@@ -30,6 +30,12 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Settings → Accessibility → "Open and close animations".
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
+/// BetterAnimations plugin duration scale (stored as f32 bits).
+pub static DURATION_SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+pub fn set_duration_scale(scale: f32) {
+    DURATION_SCALE_BITS.store(scale.clamp(0.4, 2.5).to_bits(), Relaxed);
+}
 
 /// A layer with more shapes than this isn't copied for a closing animation
 /// (a whole settings page): it opens with motion and closes at once.
@@ -63,13 +69,24 @@ struct Spec {
 
 impl Spec {
     fn of(motion: Motion, order: Order, rect: Rect, screen: Rect) -> Self {
-        let plain = Self { secs_in: 0.14, secs_out: 0.1, scale: 0.96, slide: Vec2::ZERO, fade_in: true, shrink_out: false, quad: false };
+        let scale_mult = f32::from_bits(DURATION_SCALE_BITS.load(Relaxed)).clamp(0.4, 2.5);
+        let plain = Self {
+            secs_in: 0.14 * scale_mult,
+            secs_out: 0.1 * scale_mult,
+            scale: 0.96,
+            slide: Vec2::ZERO,
+            fade_in: true,
+            shrink_out: false,
+            quad: false,
+        };
         match motion {
-            Motion::Slide(slide) => Self { secs_in: 0.2, scale: 1.0, slide, fade_in: false, ..plain },
-            Motion::Modal => Self { secs_in: 0.2, secs_out: 0.2, scale: 0.7, shrink_out: true, quad: true, ..plain },
+            Motion::Slide(slide) => Self { secs_in: 0.2 * scale_mult, scale: 1.0, slide, fade_in: false, ..plain },
+            Motion::Modal => Self { secs_in: 0.2 * scale_mult, secs_out: 0.2 * scale_mult, scale: 0.7, shrink_out: true, quad: true, ..plain },
             // A backdrop (or a page as big as the window): no growing.
-            _ if rect.width() >= screen.width() * 0.9 && rect.height() >= screen.height() * 0.9 => Self { secs_in: 0.2, secs_out: 0.15, scale: 1.0, ..plain },
-            _ if order == Order::Tooltip => Self { secs_in: 0.1, secs_out: 0.08, ..plain },
+            _ if rect.width() >= screen.width() * 0.9 && rect.height() >= screen.height() * 0.9 => {
+                Self { secs_in: 0.2 * scale_mult, secs_out: 0.15 * scale_mult, scale: 1.0, ..plain }
+            }
+            _ if order == Order::Tooltip => Self { secs_in: 0.1 * scale_mult, secs_out: 0.08 * scale_mult, ..plain },
             _ => plain,
         }
     }

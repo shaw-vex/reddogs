@@ -451,14 +451,31 @@ fn worker(
                 crate::settings::scale(&mut own, speaker);
                 let _ = active.monitor.push(own);
             }
-            let level = (crate::activity::level_db(&frame) - raised).max(-100.0);
+            let gain_db = {
+                let gain = crate::settings::input_gain();
+                if gain > 0.0 {
+                    20.0 * gain.log10()
+                } else {
+                    -100.0
+                }
+            };
+            let level = (crate::activity::level_db(&frame) - raised - gain_db).max(-100.0);
             gate.level.store(level.to_bits(), Ordering::Release);
             if !loopback {
                 CALL_INPUT_LEVEL.store(level.to_bits(), Ordering::Relaxed);
             }
             // (The mic test ignores Push to Talk: it shows what your microphone picks up.)
-            let threshold = if loopback { crate::settings::send_threshold_db() } else { crate::settings::call_threshold_db() };
-            let threshold = threshold.saturating_add(raised.round() as i16);
+            let raw_threshold = if loopback {
+                crate::settings::send_threshold_db()
+            } else {
+                crate::settings::call_threshold_db()
+            };
+            // Keep Push-to-Talk sentinel thresholds (i16::MIN / i16::MAX) untouched.
+            let threshold = if raw_threshold == i16::MIN || raw_threshold == i16::MAX {
+                raw_threshold
+            } else {
+                raw_threshold.saturating_add((raised + gain_db).round() as i16)
+            };
             if active.send_gate.apply(&mut frame, Some(threshold)) {
                 let lead = active.send_gate.take_lead();
                 for mut frame in lead.into_iter().chain([frame]) {
@@ -1166,10 +1183,13 @@ impl Playback {
             self.monitor_frame = self.monitor.pop().unwrap_or([0.0; 960]);
             self.monitor_index = 0;
         }
-        let value = sanitize(self.frame[self.index] + self.monitor_frame[self.monitor_index]);
+        let remote = self.frame[self.index];
+        let value = sanitize(remote + self.monitor_frame[self.monitor_index]);
         self.index += 1;
         self.monitor_index += 1;
-        self.played_frame[self.played_index] = value;
+        // Never feed the local mic monitor into the echo canceller's reference,
+        // or AEC3 treats your own voice as speaker echo and cancels it.
+        self.played_frame[self.played_index] = sanitize(remote);
         self.played_index += 1;
         if self.played_index == 960 {
             self.played_index = 0;
@@ -1246,7 +1266,7 @@ mod tests {
         own.push([0.5; 960]).unwrap();
         let mut rendered = [0.0_f32; 1_000];
         playback.render(&mut rendered, 1, &gate);
-        assert_eq!(reference.pop().unwrap(), [0.75; 960], "the call and your own voice");
+        assert_eq!(reference.pop().unwrap(), [0.25; 960], "only remote call audio goes to the echo canceller");
         assert!(reference.pop().is_err(), "the second frame is not finished yet");
         // Deafening plays nothing, and the unfinished frame is forgotten.
         gate.deafened.store(true, Ordering::Release);

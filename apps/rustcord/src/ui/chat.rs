@@ -22,6 +22,8 @@ pub enum UiAction {
     Block(Id),
     /// "Wave to …" in a new DM: Wumpus's wave sticker, sent as Discord's greeting.
     Wave(Id),
+    /// "Wave to say hi!" on a server join message (`m.kind == 7`).
+    WaveJoin { channel: Id, msg: Id },
     OpenContext { channel: Id, msg: Id, pos: Pos2 },
     Reveal(Id, usize),
     LoadOlder(Id),
@@ -432,7 +434,7 @@ fn system_text(m: &Message, who: &str) -> Option<String> {
         18 | 46 | FRIEND_REQUEST_ACCEPTED => return None,
         _ => {
             if m.content.is_empty() {
-                format!("{who} did something RustCord can't display yet.")
+                format!("{who} did something reddogs can't display yet.")
             } else {
                 return None;
             }
@@ -979,7 +981,7 @@ impl RustCord {
             CentralPanel::default().frame(Frame::none().fill(t.page(t.bg_primary))).show_inside(ui, |ui| {
                 ui.centered_and_justified(|ui| {
                     let what = if channel_kind::is_voice(channel.kind) { "Voice channels aren't" } else { "This kind of channel isn't" };
-                    ui.label(RichText::new(format!("{what} supported in RustCord yet.")).size(16.0).color(t.text_muted));
+                    ui.label(RichText::new(format!("{what} supported in reddogs yet.")).size(16.0).color(t.text_muted));
                 });
             });
             return;
@@ -1201,6 +1203,21 @@ impl RustCord {
                     self.toast("Wave (test): nothing sent.", false);
                 } else if !self.api_pending.contains(&tag) {
                     self.api(&tag, reqwest::Method::POST, format!("/channels/{ch}/greet"), Some(serde_json::json!({ "sticker_ids": [WAVE_STICKER.to_string()] })));
+                }
+            }
+            UiAction::WaveJoin { channel, msg } => {
+                let tag = format!("greet_join:{channel}:{msg}");
+                if !self.api_pending.contains(&tag) {
+                    let nonce = Id::from_timestamp_ms(crate::app::now_ms()).0.to_string();
+                    let body = serde_json::json!({
+                        "content": "",
+                        "tts": false,
+                        "sticker_ids": [WAVE_STICKER.to_string()],
+                        "nonce": nonce,
+                        "message_reference": { "channel_id": channel.to_string(), "message_id": msg.to_string() },
+                        "allowed_mentions": { "parse": ["users", "roles", "everyone"], "replied_user": true }
+                    });
+                    self.api(&tag, reqwest::Method::POST, format!("/channels/{channel}/messages"), Some(body));
                 }
             }
             UiAction::JumpToNew(ch) => {
@@ -3025,9 +3042,32 @@ impl RustCord {
                             ui.label(RichText::new(&sys).size(text_px()).color(t.text_muted));
                         }
                     }
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
+                    if !super::COMPACT.load(std::sync::atomic::Ordering::Relaxed) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
+                    }
                 });
+                if m.kind == 7 && self.store.channels.get(&m.channel_id).is_some_and(|ch| self.store.can_send(ch)) {
+                    ui.add_space(6.0);
+                    let tag = format!("greet_join:{}:{}", m.channel_id, m.id);
+                    let busy = self.api_pending.contains(&tag);
+                    let label = "Wave to say hi!";
+                    let font = crate::style::medium(14.0);
+                    let g = ui.painter().layout_no_wrap(label.into(), font, t.header_primary);
+                    let w = 10.0 + 22.0 + 8.0 + g.size().x + 12.0;
+                    let (pill, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
+                    let resp = ui.interact(pill, egui::Id::new(("wave_join", m.id.0)), Sense::click());
+                    let resp = if busy { resp } else { resp.on_hover_cursor(CursorIcon::PointingHand) };
+                    let fill = if resp.hovered() && !busy { t.bg_selected } else { t.bg_tertiary };
+                    ui.painter().rect(pill, 8.0, fill, Stroke::new(1.0_f32, t.border_subtle));
+                    let s = Rect::from_min_size(pos2(pill.left() + 10.0, pill.center().y - 11.0), vec2(22.0, 22.0));
+                    let sticker_anim = super::sticker_animation();
+                    super::expression::paint_sticker(ui, s, WAVE_STICKER, 3, sticker_anim == 0 || (sticker_anim == 1 && resp.hovered()), None);
+                    ui.painter().galley(pos2(s.right() + 8.0, pill.center().y - g.size().y / 2.0), g, t.header_primary);
+                    if resp.clicked() && !busy {
+                        actions.push(UiAction::WaveJoin { channel: m.channel_id, msg: m.id });
+                    }
+                }
             } else if !m.content.is_empty() && !link_only_media(m) {
                 self.render_markdown(ui, m, &m.content, color, forced, actions);
             }
@@ -3091,6 +3131,20 @@ impl RustCord {
                     }
                     if m.meta.failed {
                         ui.label(RichText::new("Failed to send. Right-click to delete.").size(11.5).color(t.danger));
+                    }
+                });
+            }
+            if let Some(res) = self.translations.get(&m.id) {
+                ui.add_space(3.0);
+                Frame::none().fill(t.bg_secondary).stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(6.0).inner_margin(Margin::symmetric(8.0, 5.0)).show(ui, |ui| {
+                    match res {
+                        Ok(txt) => {
+                            ui.label(RichText::new("Translated").size(11.0).strong().color(t.text_muted));
+                            ui.label(RichText::new(txt).size(text_px() * 0.92).color(t.text_normal));
+                        }
+                        Err(err) => {
+                            ui.label(RichText::new(format!("Translation failed: {err}")).size(12.0).color(t.danger));
+                        }
                     }
                 });
             }
@@ -4581,8 +4635,10 @@ impl RustCord {
                     if !note.is_empty() {
                         ui.label(RichText::new(note).font(crate::style::medium(text_px())).color(t.header_primary));
                     }
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
+                    if !super::COMPACT.load(std::sync::atomic::Ordering::Relaxed) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
+                    }
                 });
             }
             18 => {
@@ -4605,8 +4661,10 @@ impl RustCord {
                     ui.label(RichText::new(". See all ").size(text_px()).color(t.text_muted));
                     ui.label(RichText::new("threads").font(crate::style::medium(text_px())).color(t.header_primary));
                     ui.label(RichText::new(".").size(text_px()).color(t.text_muted));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
+                    if !super::COMPACT.load(std::sync::atomic::Ordering::Relaxed) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
+                    }
                 });
                 // The thread's card (Discord: mod-subtle fill, 4 px corners,
                 // 8 px padding; name + "N Messages ›", then its latest news).
@@ -4654,8 +4712,10 @@ impl RustCord {
                     ui.label(RichText::new("\u{2019}s poll ").size(text_px()).color(t.text_muted));
                     ui.label(RichText::new(&question).font(crate::style::medium(text_px())).color(t.header_primary));
                     ui.label(RichText::new(" has closed.").size(text_px()).color(t.text_muted));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
+                    if !super::COMPACT.load(std::sync::atomic::Ordering::Relaxed) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
+                    }
                 });
                 ui.add_space(1.0);
                 let (card, _) = ui.allocate_exact_size(vec2(ui.available_width().min(380.0), 56.0), Sense::hover());

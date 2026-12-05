@@ -207,6 +207,8 @@ pub struct RustCord {
     pub compose: crate::features::ComposeTools,
     /// Channel or category being dragged in the channel list.
     pub channel_drag: Option<Id>,
+    /// Voice member being dragged between voice channels: (guild, user, source channel).
+    pub voice_member_drag: Option<(Id, Id, Id)>,
     /// Server or folder being dragged on the server rail.
     pub rail_drag: Option<RailDrag>,
     /// Middle-click autoscroll (see ui/autoscroll.rs).
@@ -505,6 +507,8 @@ pub struct RustCord {
     pub remove_friend: Option<(Id, String)>,
     /// "Invite to Server" picked there: (channel the invite is for, who gets it).
     pub profile_invites: Vec<(Id, Id)>,
+    /// Message translations requested via the Translator Rencord plugin.
+    pub translations: HashMap<Id, Result<String, String>>,
 }
 
 /// What `main` starts before the window exists: the saved accounts are read
@@ -615,6 +619,7 @@ impl RustCord {
             full_profile: None,
             compose: Default::default(),
             channel_drag: None,
+            voice_member_drag: None,
             rail_drag: None,
             autoscroll: Default::default(),
             guild_pages: Default::default(),
@@ -771,6 +776,7 @@ impl RustCord {
             profile_more: None,
             remove_friend: None,
             profile_invites: Vec::new(),
+            translations: HashMap::new(),
         };
 
         app.restore_theme();
@@ -1106,6 +1112,7 @@ impl RustCord {
         self.search = None;
         self.share_picker = None;
         self.channel_drag = None;
+        self.voice_member_drag = None;
         self.new_since = None;
         self.pending_jump = None;
         self.pending_dm = None;
@@ -1539,6 +1546,9 @@ impl RustCord {
                     self.apply_theme();
                 }
                 Err(e) => self.theme_status = format!("Couldn't load {source}: {e}"),
+            }
+            Event::Translated { msg, result } => {
+                self.translations.insert(msg, result);
             },
             Event::Rpc(e) => {
                 match e {
@@ -2684,8 +2694,8 @@ impl RustCord {
                 SETTLED.store(settling, Ordering::Relaxed);
             }
             let settled = SETTLED.load(Ordering::Relaxed);
-            let grown = size > settled + settled / 2 && size > settled + 80;
-            grown && quiet && size <= previous && now >= last + 60
+            let grown = size > settled + settled / 3 && size > settled + 32;
+            grown && quiet && size <= previous && now >= last + 30
         };
         if due {
             crate::diagnostics::trim_working_set();
@@ -3044,6 +3054,20 @@ impl RustCord {
     }
 
     pub fn run_plugin_action(&mut self, channel: Id, msg: Id, plugin: usize, action: &str) {
+        if action == rencord::plugins::translator::ACTION_TRANSLATE {
+            let text = self.store.message(channel, msg).map(|m| m.content.clone()).unwrap_or_default();
+            let target = self
+                .rencord
+                .entries()
+                .get(plugin)
+                .map(|e| e.settings.text("targetLanguage").to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "en".to_string());
+            if !text.trim().is_empty() {
+                self.backend.send(Command::Translate { channel, msg, text, target });
+            }
+            return;
+        }
         let outcome = match self.store.message_mut(channel, msg) {
             Some(m) => self.rencord.run_message_action(plugin, action, m),
             None => return,
@@ -3051,6 +3075,29 @@ impl RustCord {
         if outcome == rencord::ActionOutcome::RemoveMessage {
             self.store.remove_message(channel, msg);
         }
+    }
+
+    /// Mark all unread channels across all servers and DMs as read at once.
+    pub fn mark_all_read(&mut self) {
+        let ids: Vec<Id> = self
+            .store
+            .channels
+            .keys()
+            .copied()
+            .filter(|ch| self.store.is_unread(*ch) || self.store.mentions(*ch) > 0)
+            .collect();
+        let mut states = Vec::new();
+        for ch in ids {
+            self.unread_marker.remove(&ch);
+            if let Some(msg) = self.store.mark_read(ch) {
+                states.push(serde_json::json!({ "channel_id": ch.to_string(), "message_id": msg.to_string(), "read_state_type": 0 }));
+            }
+        }
+        self.new_since = None;
+        for chunk in states.chunks(100) {
+            self.api("gm:ack", reqwest::Method::POST, "/read-states/ack-bulk", Some(serde_json::json!({ "read_states": chunk })));
+        }
+        self.toast("Marked all channels as read.", false);
     }
 
     // ---- themes -------------------------------------------------------------
@@ -3117,6 +3164,12 @@ impl RustCord {
     }
 
     pub fn apply_theme(&mut self) {
+        let motion_scale = self
+            .rencord
+            .enabled(rencord::plugins::better_animations::ID)
+            .and_then(|e| e.settings.text("speed").parse::<f32>().ok())
+            .unwrap_or(1.0);
+        crate::ui::motion::set_duration_scale(motion_scale);
         let base = if self.rencord.theme.base.is_empty() { "dark".to_string() } else { self.rencord.theme.base.clone() };
         let css = format!("{}\n{}", self.theme_css, self.rencord.theme.quick_css);
         if css.trim().is_empty() {
@@ -3234,7 +3287,22 @@ impl RustCord {
         body.push_str(rest);
         let body = if body.trim().is_empty() { "Sent an attachment".to_string() } else { body };
         self.notified = Some((guild, channel));
-        crate::tray::notify(&title, &body);
+        let mut icon_urls = Vec::new();
+        if let Some(g) = guild.and_then(|gid| self.store.guilds.get(&gid)) {
+            for sz in [64u32, 80, 48, 128, 32] {
+                if let Some(u) = g.guild.icon_url(sz) {
+                    icon_urls.push(u);
+                }
+            }
+        }
+        if icon_urls.is_empty() {
+            if let Some(u) = self.store.users.get(&author) {
+                for sz in [64u32, 80, 48, 128, 32] {
+                    icon_urls.push(u.avatar_or_default(sz));
+                }
+            }
+        }
+        crate::tray::notify_with_icon(&title, &body, icon_urls);
     }
 
     /// The taskbar button's badge, or the Dock icon's on macOS (Settings →
@@ -4042,9 +4110,10 @@ impl eframe::App for RustCord {
             static NEXT: AtomicU64 = AtomicU64::new(6);
             let now = ctx.input(|i| i.time) as u64;
             if now >= NEXT.load(Ordering::Relaxed) {
-                NEXT.store(now + if now < 30 { 8 } else { 30 }, Ordering::Relaxed);
+                NEXT.store(now + if now < 30 { 8 } else { 15 }, Ordering::Relaxed);
                 crate::net_images::drop_stale_files();
                 crate::net_images::drop_stale_decoded();
+                crate::video::release_idle();
                 crate::diagnostics::release_unused_memory();
                 // Dev aid (`--features memprof`): who owns the heap, once.
                 #[cfg(feature = "memprof")]

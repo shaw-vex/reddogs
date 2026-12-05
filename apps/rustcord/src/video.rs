@@ -23,10 +23,10 @@ const FRAME_TAG: &str = "#vframe=";
 const MAX_W: usize = 400;
 const MAX_H: usize = 300;
 /// Longer clips keep every n-th frame so memory stays bounded.
-const MAX_FRAMES: usize = 150;
+const MAX_FRAMES: usize = 90;
 /// A thumbnail clip (see [`thumb_key`]) keeps at most this many: a picker
 /// plays every tile in view at once.
-const MAX_THUMB_FRAMES: usize = 75;
+const MAX_THUMB_FRAMES: usize = 45;
 const THUMB_TAG: &str = "@thumb=";
 const EFFECT_TAG: &str = "@effect=";
 /// Largest size a profile effect layer is decoded to (Discord's are smaller).
@@ -79,7 +79,7 @@ const TICK_MS: u64 = 33;
 /// or RustCord isn't the focused window) gives its frames back and keeps only
 /// the first, as its still. Its file is in the image cache (memory, then
 /// disk), so playing it again costs a decode, not a download.
-const IDLE: Duration = Duration::from_secs(10);
+const IDLE: Duration = Duration::from_secs(5);
 
 /// Decode jobs: (url, file bytes).
 static JOBS: OnceLock<Mutex<Sender<(String, Arc<[u8]>)>>> = OnceLock::new();

@@ -19,15 +19,14 @@ use std::time::{Duration, Instant};
 const MAX_CONCURRENT: usize = 12;
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Downloaded (still compressed) image files kept in memory.
-const BYTES_BUDGET: usize = 48 * 1024 * 1024;
+const BYTES_BUDGET: usize = 16 * 1024 * 1024;
 /// With a disk cache, a downloaded file is only needed until it's decoded
 /// (the texture then holds the picture); one not asked for in this long is
 /// dropped from memory and re-read from disk if it's ever needed again.
-/// (30 s: a channel's worth of pictures and clips is ~40 MB of files.)
-const BYTES_TTL: Duration = Duration::from_secs(30);
+const BYTES_TTL: Duration = Duration::from_secs(15);
 /// Textures not drawn for this long are freed.
-const TEXTURE_TTL: Duration = Duration::from_secs(45);
-const EMOJI_TTL: Duration = Duration::from_secs(600);
+const TEXTURE_TTL: Duration = Duration::from_secs(20);
+const EMOJI_TTL: Duration = Duration::from_secs(180);
 
 /// Windows-rendered or Discord custom emoji.
 fn is_emoji(uri: &str) -> bool {
@@ -84,7 +83,7 @@ enum Decoded {
 /// while it was still decoding: a channel settling at its bottom leaves
 /// dozens, 13 MB apiece for big attachments) used to stay for good; now it
 /// goes after this long unasked-for, and is decoded again if it comes back.
-const DECODED_TTL: Duration = Duration::from_secs(12);
+const DECODED_TTL: Duration = Duration::from_secs(6);
 
 /// The decoded-pictures cache, for [`drop_stale_decoded`].
 static DECODED: std::sync::OnceLock<Arc<Mutex<HashMap<String, Decoded>>>> = std::sync::OnceLock::new();
@@ -367,13 +366,103 @@ impl TextureLoader for LruTextures {
 
 pub struct NetImages {
     client: reqwest::Client,
-    runtime: tokio::runtime::Runtime,
+    runtime: Arc<tokio::runtime::Runtime>,
     permits: Arc<tokio::sync::Semaphore>,
     cache: Arc<Mutex<HashMap<String, Entry>>>,
     /// On-disk copies of downloaded images (avatars, icons, emoji…), so the
     /// next launch shows them without downloading.
     disk: Option<Arc<std::path::Path>>,
     last_sweep: Mutex<Instant>,
+}
+
+struct IconFetcher {
+    client: reqwest::Client,
+    runtime: Arc<tokio::runtime::Runtime>,
+    disk: Option<Arc<std::path::Path>>,
+}
+
+static FETCHER: std::sync::OnceLock<IconFetcher> = std::sync::OnceLock::new();
+
+/// Read cached icon bytes from memory or disk, or download the primary URL,
+/// decode and resize to `size`x`size` RGBA for desktop notifications.
+pub fn fetch_icon_rgba(urls: Vec<String>, size: u32, done: impl FnOnce(Option<(Vec<u8>, u32)>) + Send + 'static) {
+    let urls: Vec<String> = urls.into_iter().filter(|u| u.starts_with("https://")).map(|u| without_fragment(&u).to_string()).collect();
+    let Some(f) = FETCHER.get() else {
+        done(None);
+        return;
+    };
+    if urls.is_empty() || size == 0 {
+        done(None);
+        return;
+    }
+    let client = f.client.clone();
+    let disk = f.disk.clone();
+    f.runtime.spawn(async move {
+        let mut raw: Option<Arc<[u8]>> = None;
+        if let Some(cache) = FILES.get() {
+            if let Ok(c) = cache.lock() {
+                for u in &urls {
+                    if let Some(Entry::Ready(b, _, _)) = c.get(u.as_str()) {
+                        raw = Some(b.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if raw.is_none() {
+            if let Some(d) = disk.clone() {
+                let candidates: Vec<_> = urls.iter().filter(|u| keep_on_disk(u)).map(|u| d.join(disk_name(u))).collect();
+                raw = tokio::task::spawn_blocking(move || {
+                    for path in candidates {
+                        if let Ok(b) = std::fs::read(path) {
+                            if !b.is_empty() {
+                                return Some(Arc::from(b));
+                            }
+                        }
+                    }
+                    None
+                })
+                .await
+                .ok()
+                .flatten();
+            }
+        }
+        if raw.is_none() {
+            let url = &urls[0];
+            if let Ok(Ok(resp)) = client.get(url).timeout(Duration::from_secs(4)).send().await.map(|r| r.error_for_status()) {
+                if resp.content_length().is_none_or(|n| n <= MAX_DOWNLOAD as u64) {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() && bytes.len() <= MAX_DOWNLOAD {
+                            let arc: Arc<[u8]> = Arc::from(bytes.as_ref());
+                            if let (Some(d), true) = (disk.as_ref(), keep_on_disk(url) && arc.len() <= DISK_MAX_FILE) {
+                                let path = d.join(disk_name(url));
+                                let save = arc.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let tmp = path.with_extension("part");
+                                    if std::fs::write(&tmp, &save).is_ok() {
+                                        let _ = std::fs::rename(&tmp, &path);
+                                    }
+                                });
+                            }
+                            raw = Some(arc);
+                        }
+                    }
+                }
+            }
+        }
+        let rgba = match raw {
+            Some(bytes) => tokio::task::spawn_blocking(move || {
+                let img = decode_limited(&bytes).ok()?;
+                let resized = img.resize_exact(size, size, image::imageops::FilterType::Lanczos3).into_rgba8();
+                Some((resized.into_vec(), size))
+            })
+            .await
+            .ok()
+            .flatten(),
+            None => None,
+        };
+        done(rgba);
+    });
 }
 
 impl NetImages {
@@ -519,7 +608,7 @@ impl NetImages {
             .build()
             .expect("image runtime");
         let client = reqwest::Client::builder()
-            .user_agent(concat!("RustCord/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("reddogs/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(MAX_CONCURRENT)
             // Only https addresses are fetched; a redirect can't lead to http.
@@ -539,14 +628,21 @@ impl NetImages {
                 prune_disk(&d)
             });
         }
+        let runtime = Arc::new(runtime);
         let cache: Arc<Mutex<HashMap<String, Entry>>> = Default::default();
         let _ = FILES.set(cache.clone());
+        let disk: Option<Arc<std::path::Path>> = disk.map(Arc::from);
+        let _ = FETCHER.set(IconFetcher {
+            client: client.clone(),
+            runtime: runtime.clone(),
+            disk: disk.clone(),
+        });
         ctx.add_bytes_loader(Arc::new(Self {
             client,
             runtime,
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
             cache,
-            disk: disk.map(Arc::from),
+            disk,
             last_sweep: Mutex::new(Instant::now()),
         }));
     }

@@ -82,11 +82,11 @@ fn percent(v: f32) -> String {
 /// What a helper process is, from its program's name.
 fn describe(p: &ProcessInfo, main: bool) -> String {
     if main {
-        return "RustCord".into();
+        return "reddogs".into();
     }
     match p.name.to_ascii_lowercase().as_str() {
         "msedgewebview2.exe" => "Embedded browser (WebView2)".into(),
-        "rustcord.exe" => "RustCord helper".into(),
+        "reddogs.exe" | "rustcord.exe" => "reddogs helper".into(),
         _ => p.name.clone(),
     }
 }
@@ -171,7 +171,7 @@ impl RustCord {
 
         ui.label(RichText::new("Process Viewer").font(strong(20.0)).color(t.header_primary));
         ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new("What RustCord is using right now: its own process and any helpers it has started. Updated every second while this page is open.").size(14.0).color(t.text_muted)).wrap());
+        ui.add(egui::Label::new(RichText::new("What reddogs is using right now: its own process and any helpers it has started. Updated every second while this page is open.").size(14.0).color(t.text_muted)).wrap());
         ui.add_space(16.0);
 
         let total_memory: u64 = pv.processes.iter().map(memory).sum();
@@ -185,10 +185,10 @@ impl RustCord {
         let (row, _) = ui.allocate_exact_size(vec2(width, 72.0), Sense::hover());
         let w = (width - gap * 3.0) / 4.0;
         let tiles = [
-            (mb(total_memory), "Memory", format!("RAM only RustCord is using. This is the figure {MONITOR} shows.")),
-            (mb(total_in_ram), "In RAM, with shared", format!("Everything of RustCord's that is in RAM, including program files and fonts that {SYSTEM} shares with other apps.")),
+            (mb(total_memory), "Memory", format!("RAM only reddogs is using. This is the figure {MONITOR} shows.")),
+            (mb(total_in_ram), "In RAM, with shared", format!("Everything of reddogs's that is in RAM, including program files and fonts that {SYSTEM} shares with other apps.")),
             (percent(total_cpu), "Processor", "Share of the whole processor used over the last second.".to_string()),
-            (threads.to_string(), "Threads", "Threads across RustCord and its helpers.".to_string()),
+            (threads.to_string(), "Threads", "Threads across reddogs and its helpers.".to_string()),
         ];
         for (i, (value, label, hint)) in tiles.iter().enumerate() {
             let r = Rect::from_min_size(pos2(row.left() + (w + gap) * i as f32, row.top()), vec2(w, 72.0));
@@ -246,16 +246,16 @@ impl RustCord {
         }
         ui.add_space(20.0);
 
-        // ---- RustCord itself, in more detail ----
+        // ---- reddogs itself, in more detail ----
         if let Some(me) = pv.processes.first() {
-            ui.label(RichText::new("RustCord in detail").font(strong(16.0)).color(t.header_primary));
+            ui.label(RichText::new("reddogs in detail").font(strong(16.0)).color(t.header_primary));
             ui.add_space(8.0);
             let up = ui.input(|i| i.time) as u64;
             let uptime = if up >= 3600 { format!("{} h {} min", up / 3600, up % 3600 / 60) } else if up >= 60 { format!("{} min {} s", up / 60, up % 60) } else { format!("{up} s") };
             let rows = [
-                ("Reserved memory (commit)", mb(me.committed), format!("Memory {SYSTEM} has set aside for RustCord, whether it is in RAM or not.")),
+                ("Reserved memory (commit)", mb(me.committed), format!("Memory {SYSTEM} has set aside for reddogs, whether it is in RAM or not.")),
                 ("Most in RAM since it started", mb(me.peak_working_set), "The highest the \"In RAM, with shared\" figure has been.".to_string()),
-                ("Processor time used", format!("{:.1} s", me.cpu_seconds), "Total processor time since RustCord started.".to_string()),
+                ("Processor time used", format!("{:.1} s", me.cpu_seconds), "Total processor time since reddogs started.".to_string()),
                 ("Handles", me.handles.to_string(), "Open files, connections and other system objects.".to_string()),
                 ("Running for", uptime, String::new()),
             ];
@@ -284,7 +284,7 @@ impl RustCord {
             }
         });
         ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(format!("Hands memory RustCord isn't using back to {SYSTEM}. RustCord also does this by itself when it has been quiet for a while.")).size(13.0).color(t.text_muted)).wrap());
+        ui.add(egui::Label::new(RichText::new(format!("Hands memory reddogs isn't using back to {SYSTEM}. reddogs also does this by itself when it has been quiet for a while.")).size(13.0).color(t.text_muted)).wrap());
         if free {
             let before = crate::diagnostics::working_set_mb() as i64;
             crate::diagnostics::release_unused_memory();

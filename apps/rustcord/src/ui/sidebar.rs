@@ -543,6 +543,22 @@ impl RustCord {
                         clicked = Some(Some(crate::app::FAVORITES));
                     }
                 }
+                if self.rencord.enabled(rencord::plugins::read_all::ID).is_some() {
+                    let any_unread = self.store.channels.keys().any(|c| self.store.is_unread(*c) || self.store.mentions(*c) > 0);
+                    if any_unread {
+                        ui.add_space(4.0);
+                        let (bx, br) = ui.allocate_exact_size(vec2(56.0, 22.0), Sense::click());
+                        let bx = Rect::from_center_size(pos2(ui.max_rect().center().x, bx.center().y), vec2(54.0, 20.0));
+                        let fill = if br.hovered() { t.accent } else { t.bg_secondary };
+                        let fg = if br.hovered() { Color32::WHITE } else { t.text_normal };
+                        ui.painter().rect_filled(bx, 6.0, fill);
+                        ui.painter().text(bx.center(), Align2::CENTER_CENTER, "Read All", crate::style::medium(11.0), fg);
+                        if br.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Mark all servers & DMs as read").clicked() {
+                            self.mark_all_read();
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
                 // Separator: a 32 px hairline, then 9 px to the first server.
                 let (rect, _) = ui.allocate_exact_size(vec2(72.0, 9.0), Sense::hover());
                 ui.painter().hline((rect.center().x - 16.0)..=(rect.center().x + 16.0), rect.top() + 0.5, Stroke::new(1.0_f32, t.border_subtle));
@@ -1200,6 +1216,67 @@ impl RustCord {
         }
     }
 
+    /// While a voice member is dragged between voice channels: highlight the
+    /// target channel under the pointer and move them on release (`MOVE_MEMBERS`).
+    fn voice_member_drag_ui(&mut self, ui: &mut Ui, gid: Id, targets: &[(Rect, Rect, Id, String)], t: &Theme) {
+        let Some((drag_gid, uid, src_ch)) = self.voice_member_drag else { return };
+        if drag_gid != gid {
+            self.voice_member_drag = None;
+            return;
+        }
+        let (pos, released, down, escape) =
+            ui.input(|i| (i.pointer.interact_pos(), i.pointer.any_released(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape)));
+        if escape || (!down && !released) {
+            self.voice_member_drag = None;
+            return;
+        }
+        let Some(pos) = pos else { return };
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let layer = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("voice_member_drag_layer")));
+        let clip = ui.clip_rect();
+        let (top_edge, bottom_edge) = (clip.top() + 40.0, clip.bottom() - 30.0);
+        if pos.y < top_edge {
+            ui.scroll_with_delta(vec2(0.0, ((top_edge - pos.y) * 0.35).min(18.0)));
+        } else if pos.y > bottom_edge {
+            ui.scroll_with_delta(vec2(0.0, -((pos.y - bottom_edge) * 0.35).min(18.0)));
+        }
+        let target = targets
+            .iter()
+            .find(|(drop_r, _, ch_id, _)| *ch_id != src_ch && (drop_r.top() - 2.0..=drop_r.bottom() + 2.0).contains(&pos.y) && clip.x_range().contains(pos.x));
+        let brand = Color32::from_rgb(0x58, 0x65, 0xf2);
+        if let Some((_, header_r, _, _)) = target {
+            let box_r = header_r.shrink2(vec2(8.0, 1.0));
+            layer.rect(box_r, 6.0, brand.gamma_multiply(0.18), Stroke::new(1.5_f32, brand));
+        }
+        let user_name = self
+            .store
+            .members
+            .get(&(gid, uid))
+            .and_then(|m| m.nick.clone())
+            .or_else(|| self.store.users.get(&uid).map(|u| u.display_name().to_string()))
+            .unwrap_or_else(|| "Member".into());
+        let label = match target {
+            Some((_, _, _, ch_name)) => format!("Move {user_name} to {ch_name}"),
+            None => user_name,
+        };
+        let g = layer.layout_no_wrap(label, FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into())), t.header_primary);
+        let bubble = Rect::from_min_size(pos + vec2(14.0, 6.0), g.size() + vec2(16.0, 8.0));
+        layer.rect(bubble, 6.0, t.bg_floating, Stroke::new(1.0_f32, t.border_subtle));
+        layer.galley(bubble.min + vec2(8.0, 4.0), g, t.header_primary);
+        ui.ctx().request_repaint();
+        if released {
+            self.voice_member_drag = None;
+            if let Some((_, _, target_ch, _)) = target {
+                self.api(
+                    "voice-move",
+                    reqwest::Method::PATCH,
+                    format!("/guilds/{gid}/members/{uid}"),
+                    Some(serde_json::json!({ "channel_id": target_ch.to_string() })),
+                );
+            }
+        }
+    }
+
     /// Put `dragged` before / after `target` (or first inside a category),
     /// renumbering its siblings like Discord: PATCH /guilds/{id}/channels.
     fn move_channel(&mut self, gid: Id, dragged: Id, target: Id, target_is_cat: bool, after: bool) {
@@ -1295,6 +1372,7 @@ impl RustCord {
             }
         }
         let can_manage = self.store.has_perm(gid, discord::model::permissions::MANAGE_CHANNELS);
+        let can_move_members = self.store.has_perm(gid, discord::model::permissions::MOVE_MEMBERS);
         // While Members / Server Boosts / Server Shop shows, no channel is selected.
         let page_open = self.guild_page_active();
         let can_invite = self.store.has_perm(gid, discord::model::permissions::CREATE_INSTANT_INVITE);
@@ -1303,6 +1381,12 @@ impl RustCord {
         // Drag to move (with Manage Channels): where each row is, for the drop.
         let mut targets: Vec<(Rect, Id, bool)> = Vec::new();
         let mut drag_start: Option<Id> = None;
+        // Drag a voice member to another voice channel (with Move Members).
+        let mut voice_targets: Vec<(Rect, Rect, Id, String)> = Vec::new();
+        let mut voice_drag_start: Option<(Id, Id, Id)> = None;
+        if let Some(Err(e)) = self.api_take("voice-move") {
+            self.toast(format!("Couldn't move them: {e}"), true);
+        }
         match self.api_take("chan-reorder") {
             Some(Err(e)) => {
                 for (id, pos, parent) in std::mem::take(&mut self.guild_pages.reorder_undo) {
@@ -1391,6 +1475,25 @@ impl RustCord {
                     if out.resp.hovered() && !selected {
                         hovered_channel = Some(*id);
                     }
+                    if !channel_kind::is_voice(*kind) && self.channel_drag.is_none() {
+                        if let Some(cp) = self.rencord.enabled(rencord::plugins::channels_preview::ID) {
+                            let lines: usize = cp.settings.text("lines").parse().unwrap_or(3).clamp(1, 5);
+                            if let Some(cm) = self.store.messages.get(id) {
+                                let preview: Vec<_> = cm.list.iter().rev().filter(|m| !m.content.trim().is_empty()).take(lines).collect();
+                                if !preview.is_empty() {
+                                    out.resp = out.resp.on_hover_ui(|ui| {
+                                        ui.set_max_width(280.0);
+                                        ui.label(egui::RichText::new(format!("#{name}")).strong().size(12.0).color(t.header_primary));
+                                        for m in preview.iter().rev() {
+                                            let who = self.store.name_in(Some(gid), Some(*id), &m.author);
+                                            let snip: String = m.content.chars().take(70).collect();
+                                            ui.label(egui::RichText::new(format!("{who}: {snip}")).size(12.0).color(t.text_normal));
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
                     if out.resp.secondary_clicked() {
                         channel_menu = out.resp.interact_pointer_pos().map(|p| (*id, p));
                     }
@@ -1406,16 +1509,24 @@ impl RustCord {
                     // Who's in this voice channel: avatar, server nickname,
                     // and Discord's mute / deafen / LIVE / camera marks.
                     if channel_kind::is_voice(*kind) {
+                        let header_rect = out.resp.rect;
+                        let mut drop_rect = header_rect;
                         // Whoever is live goes first, like Discord.
                         let mut in_voice = self.store.voice.get(id).cloned().unwrap_or_default();
                         in_voice.sort_by_key(|u| !self.store.voice_flags.get(u).is_some_and(|f| f.streaming));
+                        let sense = if can_move_members { Sense::click_and_drag() } else { Sense::click() };
                         for uid in in_voice {
                             let user = self.store.users.get(&uid).cloned();
                             let nick = self.store.members.get(&(gid, uid)).and_then(|m| m.nick.clone());
                             let uname = nick.or_else(|| user.as_ref().map(|u| u.display_name().to_string())).unwrap_or_else(|| "Loading…".into());
-                            let (r, vresp) = ui.allocate_exact_size(vec2(ui.available_width(), super::dense(32.0)), Sense::click());
+                            let (r, vresp) = ui.allocate_exact_size(vec2(ui.available_width(), super::dense(32.0)), sense);
+                            drop_rect = drop_rect.union(r);
+                            if can_move_members && drag_began(ui, &vresp) {
+                                voice_drag_start = Some((gid, uid, *id));
+                            }
+                            let dragging_this = self.voice_member_drag == Some((gid, uid, *id));
                             let row = Rect::from_min_max(pos2(r.left() + 36.0, r.top() + 1.0), pos2(r.right() - 8.0, r.bottom() - 1.0));
-                            if vresp.hovered() {
+                            if vresp.hovered() && self.voice_member_drag.is_none() {
                                 ui.painter().rect_filled(row, 4.0, t.bg_hover);
                             }
                             let av = Rect::from_center_size(pos2(row.left() + 16.0, r.center().y), vec2(24.0, 24.0));
@@ -1448,15 +1559,21 @@ impl RustCord {
                                 right = pill.left() - 4.0;
                             }
                             let p = ui.painter_at(Rect::from_min_max(row.min, pos2(right, row.bottom())));
-                            let fg = if vresp.hovered() { t.interactive_hover } else { t.channel_default };
+                            let fg = if dragging_this {
+                                t.text_muted
+                            } else if vresp.hovered() {
+                                t.interactive_hover
+                            } else {
+                                t.channel_default
+                            };
                             super::paint_text_emoji(ui, &p, pos2(av.right() + 8.0, r.center().y), &uname, FontId::proportional(14.0), fg);
-                            if flags.streaming && vresp.hovered() {
+                            if flags.streaming && vresp.hovered() && self.voice_member_drag.is_none() {
                                 stream_hover = Some((uid, *id, pos2(ui.max_rect().right() + 8.0, row.top() - 40.0)));
                             }
-                            if vresp.secondary_clicked() {
+                            if vresp.secondary_clicked() && self.voice_member_drag.is_none() {
                                 voice_menu = Some((uid, vresp.interact_pointer_pos().unwrap_or(row.center())));
                             }
-                            if vresp.clicked() {
+                            if vresp.clicked() && self.voice_member_drag.is_none() {
                                 if flags.streaming && Some(uid) != self.store.me_id() {
                                     watch_stream = Some((uid, *id));
                                 } else if let Some(u) = user {
@@ -1464,6 +1581,7 @@ impl RustCord {
                                 }
                             }
                         }
+                        voice_targets.push((drop_rect, header_rect, *id, name.clone()));
                     }
                 }
             }
@@ -1490,8 +1608,11 @@ impl RustCord {
         if let Some((uid, ch)) = watch_stream {
             self.watch_from_list(uid, ch);
         }
-        if let Some(id) = drag_start.filter(|_| self.channel_drag.is_none()) {
+        if let Some(id) = drag_start.filter(|_| self.channel_drag.is_none() && self.voice_member_drag.is_none()) {
             self.channel_drag = Some(id);
+        }
+        if let Some(drag) = voice_drag_start.filter(|_| self.voice_member_drag.is_none() && self.channel_drag.is_none()) {
+            self.voice_member_drag = Some(drag);
         }
         if let Some(id) = join_voice {
             self.join_voice(id);
@@ -1500,6 +1621,7 @@ impl RustCord {
             self.open_channel_menu(id, at);
         }
         self.channel_drag_ui(ui, gid, &targets, t);
+        self.voice_member_drag_ui(ui, gid, &voice_targets, t);
         if let Some(id) = select {
             // Picking a channel leaves Members / Server Boosts / Server Shop.
             self.guild_pages.open = None;
@@ -1588,8 +1710,14 @@ impl RustCord {
         let plus = pb.on_hover_text("Create DM").clicked();
 
         let mut select = None;
-        // Pinned DMs first (Discord: its own group, newest message first like the rest).
-        let pinned: Vec<Id> = self.store.dm_list().into_iter().filter(|id| self.store.pinned_dms.contains(id)).collect();
+        // Pinned DMs first (Discord: its own group, newest message first like the rest),
+        // merged with PinDMs Rencord local pins if enabled.
+        let local_pins = self
+            .rencord
+            .enabled(rencord::plugins::pin_dms::ID)
+            .map(|e| rencord::plugins::pin_dms::pinned_ids(&e.settings.list("pinned")))
+            .unwrap_or_default();
+        let pinned: Vec<Id> = self.store.dm_list().into_iter().filter(|id| self.store.pinned_dms.contains(id) || local_pins.contains(id)).collect();
         let mut menu_at: Option<(Id, egui::Pos2)> = None;
         let mut hovered_dm = None;
         let mut close_dm: Option<(Id, bool)> = None;
@@ -1783,7 +1911,11 @@ impl RustCord {
             return;
         };
         let t = self.theme.clone();
-        let is_pinned = self.store.pinned_dms.contains(&id);
+        let local_pinned = self
+            .rencord
+            .enabled(rencord::plugins::pin_dms::ID)
+            .is_some_and(|e| rencord::plugins::pin_dms::pinned_ids(&e.settings.list("pinned")).contains(&id));
+        let is_pinned = self.store.pinned_dms.contains(&id) || local_pinned;
         let is_group = chan.kind == channel_kind::GROUP_DM;
         let person = (!is_group).then(|| chan.recipients.first().cloned()).flatten();
         let last_msg = chan.last_message_id;
@@ -1845,6 +1977,16 @@ impl RustCord {
                 }
             }
             Some(1) => {
+                if let Some(e) = self.rencord.enabled(rencord::plugins::pin_dms::ID) {
+                    let mut list = e.settings.list("pinned");
+                    let sid = id.to_string();
+                    if is_pinned {
+                        list.retain(|x| x != &sid);
+                    } else if !list.contains(&sid) {
+                        list.push(sid);
+                    }
+                    self.rencord.set_setting_by_id(rencord::plugins::pin_dms::ID, "pinned", rencord::SettingValue::Text(list.join(", ")));
+                }
                 // Flip Discord's FAVORITED bit on this DM's override, here and on the account.
                 let flags = self.store.dm_flags.get(&id).copied().unwrap_or(0) ^ crate::store::DM_PINNED;
                 self.store.dm_flags.insert(id, flags);
@@ -1981,9 +2123,10 @@ impl RustCord {
             (false, false) if hovered => t.bg_hover,
             _ => Color32::TRANSPARENT,
         };
+        let fake_deaf_on = self.rencord.enabled(rencord::plugins::fake_deafen::ID).is_some();
         for (which, glyph, on, tip, kind, more) in [
             (0, icon::MIC, self.self_mute || self.self_deaf, if self.self_mute || self.self_deaf { "Unmute" } else { "Mute" }, VoiceMenuKind::Input, "Input Options"),
-            (1, icon::HEADPHONES, self.self_deaf, if self.self_deaf { "Undeafen" } else { "Deafen" }, VoiceMenuKind::Output, "Output Options"),
+            (1, icon::HEADPHONES, self.self_deaf || fake_deaf_on, if fake_deaf_on { "Fake Deafen ON (Right-click to turn off)" } else if self.self_deaf { "Undeafen (Right-click for Fake Deafen)" } else { "Deafen (Right-click for Fake Deafen)" }, VoiceMenuKind::Output, "Output Options"),
         ] {
             let r = Rect::from_min_size(pos2(buttons_left + which as f32 * 57.0, cy - 16.0), vec2(49.0, 32.0));
             let main = Rect::from_min_size(r.min, vec2(32.0, 32.0));
@@ -2004,12 +2147,18 @@ impl RustCord {
             // The chevrons stay Discord's grey (red while muted).
             let cc = if on { MUTED_RED } else if nr.hovered() || open { t.header_primary } else { t.interactive_normal };
             ui.painter().text(nub.center(), Align2::CENTER_CENTER, chevron(open), icon_font(12.0), cc);
-            if mr.on_hover_text(tip).clicked() {
+            let mr_tip = mr.on_hover_text(tip);
+            if mr_tip.clicked() {
                 if which == 0 {
                     toggle_mute = true;
                 } else {
                     toggle_deaf = true;
                 }
+            } else if which == 1 && mr_tip.secondary_clicked() {
+                let next = !fake_deaf_on;
+                self.rencord.set_enabled_by_id(rencord::plugins::fake_deafen::ID, next);
+                self.voice_mute_changed();
+                self.toast(if next { "Fake Deafen enabled." } else { "Fake Deafen disabled." }, false);
             }
             self.voice_menu_anchor(kind, r);
             let nr = if open { nr } else { nr.on_hover_text(more) };

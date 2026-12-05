@@ -1892,6 +1892,37 @@ impl RustCord {
                     });
                 }
             }
+            if self.rencord.enabled(rencord::plugins::permissions_viewer::ID).is_some() {
+                if let (Some(g), Some(mem)) = (guild, member.as_ref()) {
+                    if let Some(gs) = self.store.guilds.get(&g) {
+                        let mask = if gs.guild.owner_id == Some(user.id) {
+                            discord::model::permissions::ADMINISTRATOR
+                        } else {
+                            let mut m = gs.guild.roles.iter().find(|r| r.id == g).map_or(0u64, |r| r.permissions.parse::<u64>().unwrap_or(0));
+                            for r in gs.guild.roles.iter().filter(|r| mem.roles.contains(&r.id)) {
+                                m |= r.permissions.parse::<u64>().unwrap_or(0);
+                            }
+                            m
+                        };
+                        let perms = rencord::plugins::permissions_viewer::labels_for(mask);
+                        if !perms.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(bold("Permissions").size(12.0).color(t.header_primary));
+                            ui.add_space(6.0);
+                            let edge = if self.theme_colors(user.id, guild).is_some() { crate::style::rgba(255, 255, 255, 20) } else { t.border_subtle };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                for p in perms {
+                                    let g_lbl = ui.painter().layout_no_wrap(p.to_string(), FontId::proportional(11.5), subtle(t));
+                                    let (r, _) = ui.allocate_exact_size(vec2(g_lbl.size().x + 12.0, 22.0), Sense::hover());
+                                    ui.painter().rect(r.shrink(0.5), 6.0, overlay(0.08), Stroke::new(1.0_f32, edge));
+                                    ui.painter().galley(pos2(r.left() + 6.0, r.center().y - g_lbl.size().y / 2.0), g_lbl, subtle(t));
+                                }
+                            });
+                        }
+                    }
+                }
+            }
 
             };
             // Like Discord: a popout taller than the window (20 px to spare)
@@ -2247,6 +2278,7 @@ impl RustCord {
             }
         } else if out.edit_profile {
             self.profile = None;
+            self.settings_tab = crate::app::SettingsTab::Profiles;
             self.settings_open = true;
         } else if !menu_open && self.profile_more.is_none() && ((area.response.clicked_elsewhere() && ctx.cumulative_pass_nr() > opened + 1) || ctx.input(|i| i.key_pressed(Key::Escape))) {
             self.profile = None;
@@ -2591,10 +2623,14 @@ impl RustCord {
         let t = self.theme.clone();
         let (anchor, opened, mut status_open, mut switch_open) = (menu.pos, menu.opened_frame, menu.status_open, menu.switch_open);
         let bg = self.popout_background(me.id, None);
+        let card_light = self.theme_colors(me.id, None).map(|(p, _)| !theme::is_dark(p)).unwrap_or(t.light);
         let current = if self.store.my_status.is_empty() { "online".to_string() } else { self.store.my_status.clone() };
         let bold14 = FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into()));
         let label14 = crate::style::medium(14.0);
-        let subtle = if t.light { t.header_secondary } else { Color32::from_rgb(0xb5, 0xba, 0xc1) };
+        let subtle = if card_light { Color32::from_rgb(0x2e, 0x33, 0x38) } else { Color32::from_rgb(0xb5, 0xba, 0xc1) };
+        let group_fill = if card_light { Color32::from_black_alpha(18) } else { overlay(0.12) };
+        let row_hover = if card_light { Color32::from_black_alpha(28) } else { overlay(0.16) };
+        let line_color = if card_light { Color32::from_black_alpha(26) } else { t.border_subtle };
         let mut orbs_open = menu.orbs_open;
         // Your Orbs balance (Discord's GET /users/@me/virtual-currency/balance).
         let orbs: Option<u64> = self.api_results.get("orbs-balance").and_then(|r| r.as_ref().ok()).and_then(|v| v["balance"].as_u64());
@@ -2614,7 +2650,7 @@ impl RustCord {
         let row = |ui: &mut Ui, glyph: Option<&str>, dot: Option<&str>, label: &str, chevron: bool, color: Color32| -> egui::Response {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
             if resp.hovered() {
-                ui.painter().rect_filled(r, 8.0, overlay(0.16));
+                ui.painter().rect_filled(r, 8.0, row_hover);
             }
             if let Some(g) = glyph {
                 super::paint_icon(ui.painter(), Rect::from_center_size(r.left_center() + vec2(16.0, 0.0), vec2(16.0, 16.0)), g, color);
@@ -2630,7 +2666,7 @@ impl RustCord {
         };
         // A rounded group of rows with hairlines between them.
         let group = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
-            Frame::none().fill(overlay(0.12)).rounding(8.0).inner_margin(8.0).show(ui, |ui| {
+            Frame::none().fill(group_fill).rounding(8.0).inner_margin(8.0).show(ui, |ui| {
                 // The card's 16px margins and this frame's own 8px.
                 ui.set_width(POPOUT_W - 32.0 - 16.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -2642,7 +2678,7 @@ impl RustCord {
             ui.add_space(8.0);
             let y = ui.cursor().top() + 0.5;
             let x = ui.max_rect().x_range();
-            ui.painter().hline(egui::Rangef::new(x.min + 4.0, x.max - 4.0), y, Stroke::new(1.0_f32, t.border_subtle));
+            ui.painter().hline(egui::Rangef::new(x.min + 4.0, x.max - 4.0), y, Stroke::new(1.0_f32, line_color));
             ui.add_space(9.0);
         };
 
@@ -2888,6 +2924,7 @@ impl RustCord {
             self.open_custom_status_dialog();
         } else if out.edit_profile {
             self.account_menu = None;
+            self.settings_tab = crate::app::SettingsTab::Profiles;
             self.settings_open = true;
         } else if (clicked_outside && ctx.cumulative_pass_nr() > opened + 1) || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.account_menu = None;

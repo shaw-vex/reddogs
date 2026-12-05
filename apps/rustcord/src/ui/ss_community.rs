@@ -22,10 +22,10 @@ use serde_json::{json, Value};
 /// makes the channel itself.
 const CREATE: Id = Id(1);
 
-/// Open this server on discord.com, for what RustCord doesn't show.
+/// Open this server on discord.com, for what reddogs doesn't show.
 fn open_on_web(app: &mut RustCord, g: Id) {
     app.ctx.open_url(egui::OpenUrl::new_tab(format!("https://discord.com/channels/{g}")));
-    app.toast("Opened this server on discord.com: RustCord doesn't have that screen yet.", false);
+    app.toast("Opened this server on discord.com: reddogs doesn't have that screen yet.", false);
 }
 
 // ---- Access ----------------------------------------------------------------------------------------

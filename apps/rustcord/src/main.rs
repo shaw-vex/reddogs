@@ -88,9 +88,9 @@ fn main() -> eframe::Result<()> {
     let launch = app::Launch::begin(&backend, demo);
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title(if demo { "RustCord (demo)" } else { "RustCord" })
-        // Linux: matches rustcord.desktop, so the dock shows RustCord's icon.
-        .with_app_id("rustcord")
+        .with_title(if demo { "reddogs (demo)" } else { "reddogs" })
+        // Linux: matches rustcord.desktop, so the dock shows the app's icon.
+        .with_app_id("reddogs")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([940.0, 560.0])
         .with_icon(app_icon());
@@ -103,7 +103,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions { viewport, ..Default::default() };
 
     let result = eframe::run_native(
-        "RustCord",
+        "reddogs",
         options,
         Box::new(move |cc| {
             #[cfg(target_os = "linux")]

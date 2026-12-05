@@ -31,7 +31,7 @@ pub enum TrayAction {
 }
 
 #[cfg(windows)]
-pub use win::{is_foreground, notify, remove, round_corners, set_badge, set_window_icons, start, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus};
+pub use win::{is_foreground, notify, notify_with_icon, remove, round_corners, set_badge, set_window_icons, start, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus};
 #[cfg(target_os = "linux")]
 pub use linux::{remove, start};
 
@@ -53,6 +53,8 @@ pub fn take_keyboard_focus(_: isize) {}
 pub fn set_window_icons(_: isize) {}
 #[cfg(not(windows))]
 pub fn notify(_: &str, _: &str) {}
+#[cfg(not(windows))]
+pub fn notify_with_icon(_: &str, _: &str, _: Vec<String>) {}
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_badge(_: isize, _: Badge) {}
 
@@ -110,10 +112,10 @@ mod linux {
 
     impl ksni::Tray for Tray {
         fn id(&self) -> String {
-            "rustcord".into()
+            "reddogs".into()
         }
         fn title(&self) -> String {
-            "RustCord".into()
+            "reddogs".into()
         }
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
             icon()
@@ -219,7 +221,7 @@ mod win {
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_NOSOUND, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const WM_TRAY: u32 = WM_APP + 1;
@@ -233,6 +235,7 @@ mod win {
     static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR_CREATED: AtomicIsize = AtomicIsize::new(0);
+    static LAST_BALLOON_ICON: AtomicIsize = AtomicIsize::new(0);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -267,28 +270,94 @@ mod win {
         }
     }
 
-    /// A Windows notification from the tray icon (silent: RustCord plays its
-    /// own sound). Clicking it sends [`TrayAction::Notification`].
-    pub fn notify(title: &str, text: &str) {
+    /// Convert an RGBA icon to a rounded 32-bit premultiplied BGRA Windows HICON.
+    unsafe fn balloon_icon(rgba: &[u8], n: u32) -> HICON {
+        use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+        let side = n as usize;
+        if side == 0 || rgba.len() != side * side * 4 {
+            return std::ptr::null_mut();
+        }
+        let mut px = vec![0u8; side * side * 4];
+        let half = side as f32 * 0.5;
+        let radius = side as f32 * 0.25;
+        let inner = half - radius;
+        for y in 0..side {
+            for x in 0..side {
+                let cx = (x as f32 + 0.5 - half).abs() - inner;
+                let cy = (y as f32 + 0.5 - half).abs() - inner;
+                let dist = cx.max(0.0).hypot(cy.max(0.0)) + cx.max(cy).min(0.0) - radius;
+                let mask = (0.5 - dist).clamp(0.0, 1.0);
+                let i = (y * side + x) * 4;
+                let a = (rgba[i + 3] as f32 / 255.0) * mask;
+                px[i] = (rgba[i + 2] as f32 * a).round() as u8;
+                px[i + 1] = (rgba[i + 1] as f32 * a).round() as u8;
+                px[i + 2] = (rgba[i] as f32 * a).round() as u8;
+                px[i + 3] = (a * 255.0).round() as u8;
+            }
+        }
+        let color = CreateBitmap(side as i32, side as i32, 1, 32, px.as_ptr() as *const core::ffi::c_void);
+        let mask_bits = vec![0u8; (side * side).div_ceil(8)];
+        let mask = CreateBitmap(side as i32, side as i32, 1, 1, mask_bits.as_ptr() as *const core::ffi::c_void);
+        let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(color as _);
+        DeleteObject(mask as _);
+        icon
+    }
+
+    unsafe fn show_balloon(title: &str, text: &str, icon: Option<(Vec<u8>, u32)>) {
         let h = TRAY_HWND.load(Ordering::Acquire);
         if h == 0 {
             return;
         }
-        unsafe {
-            let mut nid = icon_data(h as HWND);
-            nid.uFlags = NIF_INFO;
+        let balloon = icon.map(|(rgba, n)| balloon_icon(&rgba, n)).unwrap_or(std::ptr::null_mut());
+        let mut nid = icon_data(h as HWND);
+        nid.uFlags = NIF_INFO;
+        if !balloon.is_null() {
+            nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
+            nid.hBalloonIcon = balloon;
+        } else {
             nid.dwInfoFlags = NIIF_USER | NIIF_NOSOUND;
-            let put = |text: &str, out: &mut [u16]| {
-                let max = out.len() - 1;
-                for (i, c) in text.encode_utf16().take(max).enumerate() {
-                    out[i] = c;
-                }
-            };
-            put(title, &mut nid.szInfoTitle);
-            // An empty text would remove the notification instead of showing it.
-            put(if text.is_empty() { " " } else { text }, &mut nid.szInfo);
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
+        let put = |text: &str, out: &mut [u16]| {
+            let max = out.len() - 1;
+            for (i, c) in text.encode_utf16().take(max).enumerate() {
+                out[i] = c;
+            }
+        };
+        put(title, &mut nid.szInfoTitle);
+        // An empty text would remove the notification instead of showing it.
+        put(if text.is_empty() { " " } else { text }, &mut nid.szInfo);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        let prev = LAST_BALLOON_ICON.swap(balloon as isize, Ordering::AcqRel);
+        if prev != 0 {
+            DestroyIcon(prev as HICON);
+        }
+    }
+
+    /// A Windows notification from the tray icon (silent: reddogs plays its
+    /// own sound). Clicking it sends [`TrayAction::Notification`].
+    pub fn notify(title: &str, text: &str) {
+        unsafe { show_balloon(title, text, None) };
+    }
+
+    /// A Windows notification with a custom server/DM icon (falls back to the
+    /// app icon if no image could be loaded).
+    pub fn notify_with_icon(title: &str, text: &str, icon_urls: Vec<String>) {
+        let h = TRAY_HWND.load(Ordering::Acquire);
+        if h == 0 {
+            return;
+        }
+        if icon_urls.is_empty() {
+            unsafe { show_balloon(title, text, None) };
+            return;
+        }
+        let px = unsafe { GetSystemMetrics(SM_CXICON).max(32) as u32 };
+        let title = title.to_string();
+        let text = text.to_string();
+        crate::net_images::fetch_icon_rgba(icon_urls, px, move |rgba| unsafe {
+            show_balloon(&title, &text, rgba);
+        });
     }
 
     /// Windows' "Animation effects" (Settings → Accessibility → Visual effects).
@@ -494,7 +563,7 @@ mod win {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon as HICON;
-        let tip = wide("RustCord");
+        let tip = wide("reddogs");
         for (i, c) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
             nid.szTip[i] = *c;
         }
@@ -503,7 +572,7 @@ mod win {
 
     unsafe fn show_menu(hwnd: HWND) {
         let menu = CreatePopupMenu();
-        let items: [(usize, &str); 5] = [(ID_OPEN, "Open"), (ID_ABOUT, "About"), (ID_RESET, "Reset RustCord"), (ID_RESTART, "Restart"), (ID_QUIT, "Quit")];
+        let items: [(usize, &str); 5] = [(ID_OPEN, "Open"), (ID_ABOUT, "About"), (ID_RESET, "Reset reddogs"), (ID_RESTART, "Restart"), (ID_QUIT, "Quit")];
         for (id, label) in items {
             if id == ID_RESTART {
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -538,8 +607,8 @@ mod win {
                     ID_OPEN => send(TrayAction::Open),
                     ID_ABOUT => send(TrayAction::About),
                     ID_RESET => {
-                        let text = wide("Reset RustCord?\n\nThis logs you out, clears RustCord's cache and resets all of its settings. RustCord restarts afterwards.");
-                        let title = wide("Reset RustCord");
+                        let text = wide("Reset reddogs?\n\nThis logs you out, clears reddogs's cache and resets all of its settings. reddogs restarts afterwards.");
+                        let title = wide("Reset reddogs");
                         if MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES {
                             send(TrayAction::Reset);
                         }
@@ -551,6 +620,10 @@ mod win {
                 0
             }
             WM_CLOSE => {
+                let prev = LAST_BALLOON_ICON.swap(0, Ordering::AcqRel);
+                if prev != 0 {
+                    DestroyIcon(prev as HICON);
+                }
                 let nid = icon_data(hwnd);
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 DestroyWindow(hwnd);
@@ -602,7 +675,7 @@ mod win {
         let class = wide("RustCordTrayWindow");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
         RegisterClassW(&wc);
-        let title = wide("RustCord tray");
+        let title = wide("reddogs tray");
         let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
         if hwnd.is_null() {
             log::warn!("tray: couldn't create the tray window");

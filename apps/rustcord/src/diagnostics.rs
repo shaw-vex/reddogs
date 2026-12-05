@@ -187,10 +187,15 @@ pub fn close_other_instances() {
         }
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let me = std::process::id().to_string();
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "reddogs.exe".to_string());
         let run = |force: bool| {
             // Exactly this program: not its setup, uninstaller or anything
             // else whose name starts the same.
-            let mut args = vec!["/FI", "IMAGENAME eq rustcord.exe"];
+            let image_filter = format!("IMAGENAME eq {exe_name}");
+            let mut args = vec!["/FI", image_filter.as_str()];
             let pid_filter = format!("PID ne {me}");
             args.push("/FI");
             args.push(&pid_filter);
@@ -298,19 +303,16 @@ pub mod idle {
 
     /// Idle this long in the background (another window in front,
     /// minimised, in the tray) / in front but untouched.
-    const BACKGROUND_SECS: u64 = 60;
-    const FOREGROUND_SECS: u64 = 300;
+    const BACKGROUND_SECS: u64 = 15;
+    const FOREGROUND_SECS: u64 = 60;
     /// While still idle, again only after it has grown this much since.
-    const REGROW_MB: u64 = 64;
-    const REGROW_SECS: u64 = 300;
+    const REGROW_MB: u64 = 24;
+    const REGROW_SECS: u64 = 60;
     /// In a call: the first release this long after it started (joining and
     /// the first decoded pictures have settled by then), and again after a
-    /// regrowth once this long has passed. A watched 1080p stream keeps about
-    /// 100 MB in use; what comes back beyond that is mostly pages something
-    /// else read in (a virus scanner sweeps the whole process, ~200 MB at
-    /// once), which nothing in RustCord touches again.
-    const CALL_SETTLE_SECS: u64 = 60;
-    const CALL_REGROW_SECS: u64 = 60;
+    /// regrowth once this long has passed.
+    const CALL_SETTLE_SECS: u64 = 20;
+    const CALL_REGROW_SECS: u64 = 30;
 
     static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
     static FOREGROUND: AtomicBool = AtomicBool::new(true);
@@ -370,13 +372,13 @@ pub mod idle {
     fn call_releases_settle_then_wait_for_regrowth() {
         let mut call = CallReleases::default();
         assert!(!call.due(100, 200), "not while joining");
-        assert!(!call.due(150, 200));
-        assert!(call.due(160, 200), "a minute in");
-        call.released(160);
-        assert!(!call.due(170, 90), "settles at 90 MB");
-        assert!(!call.due(300, 140), "50 MB regrowth is not enough");
-        assert!(!call.due(210, 160), "nor before a minute has passed");
-        assert!(call.due(220, 160));
+        assert!(!call.due(100 + CALL_SETTLE_SECS - 1, 200));
+        assert!(call.due(100 + CALL_SETTLE_SECS, 200), "once settled");
+        call.released(120);
+        assert!(!call.due(130, 90), "settles at 90 MB");
+        assert!(!call.due(300, 90 + REGROW_MB - 1), "small regrowth is not enough");
+        assert!(!call.due(120 + CALL_REGROW_SECS - 1, 90 + REGROW_MB), "nor before wait passes");
+        assert!(call.due(120 + CALL_REGROW_SECS, 90 + REGROW_MB));
     }
 
     /// Start watching (once, at start-up).
@@ -394,6 +396,9 @@ pub mod idle {
                     let size = super::working_set_mb();
                     let call = call.get_or_insert_default();
                     if call.due(now, size) {
+                        crate::net_images::drop_stale_files();
+                        crate::net_images::drop_stale_decoded();
+                        crate::video::release_idle();
                         super::release_unused_memory();
                         super::trim_working_set();
                         log::info!("memory: in a call with {size} MB in RAM, unused pages handed back to the system");
@@ -407,7 +412,7 @@ pub mod idle {
                     released_at = 0;
                 }
                 let wait = if FOREGROUND.load(Relaxed) { FOREGROUND_SECS } else { BACKGROUND_SECS };
-                if now < 30 || BUSY.load(Relaxed) || IN_CALL.load(Relaxed) || now < last_input + wait {
+                if now < 15 || BUSY.load(Relaxed) || IN_CALL.load(Relaxed) || now < last_input + wait {
                     continue;
                 }
                 let size = super::working_set_mb();
@@ -419,6 +424,9 @@ pub mod idle {
                         continue;
                     }
                 }
+                crate::net_images::drop_stale_files();
+                crate::net_images::drop_stale_decoded();
+                crate::video::release_idle();
                 super::release_unused_memory();
                 super::trim_working_set();
                 log::info!("memory: idle {} s with {size} MB in RAM, unused pages handed back to the system", now - last_input);

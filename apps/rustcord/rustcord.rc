@@ -17,10 +17,10 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "RustCord"
-            VALUE "ProductName", "RustCord"
-            VALUE "InternalName", "rustcord"
-            VALUE "OriginalFilename", "rustcord.exe"
+            VALUE "FileDescription", "reddogs"
+            VALUE "ProductName", "reddogs"
+            VALUE "InternalName", "reddogs"
+            VALUE "OriginalFilename", "reddogs.exe"
             VALUE "FileVersion", "@VERSION@"
             VALUE "ProductVersion", "@VERSION@"
         END

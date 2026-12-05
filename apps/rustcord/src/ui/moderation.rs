@@ -76,6 +76,8 @@ struct Menu {
     opened: u64,
     /// The Roles submenu is open, beside the row with this top.
     roles: Option<f32>,
+    /// The Move To voice-channel submenu is open, beside the row with this top.
+    move_to: Option<f32>,
 }
 
 enum Dialog {
@@ -121,6 +123,7 @@ enum Pick {
     Role(Id, bool),
     ServerMute(bool),
     ServerDeaf(bool),
+    MoveTo(Id),
     Disconnect,
     Timeout,
     RemoveTimeout,
@@ -382,7 +385,7 @@ impl RustCord {
         }
         self.context_menu = None;
         self.voice_ui.menu = None;
-        self.moderation.menu = Some(Menu { guild, user, pos, opened: self.ctx.cumulative_pass_nr(), roles: None });
+        self.moderation.menu = Some(Menu { guild, user, pos, opened: self.ctx.cumulative_pass_nr(), roles: None, move_to: None });
     }
 
     /// Chat: a right-click on a server message's author (avatar or name)
@@ -605,7 +608,7 @@ impl RustCord {
 
     fn member_menu_ui(&mut self, ctx: &egui::Context) {
         let Some(menu) = self.moderation.menu.as_ref() else { return };
-        let (g, user, pos, opened, roles_at) = (menu.guild, menu.user.clone(), menu.pos, menu.opened, menu.roles);
+        let (g, user, pos, opened, roles_at, move_to_at) = (menu.guild, menu.user.clone(), menu.pos, menu.opened, menu.roles, menu.move_to);
         if !self.store.guilds.contains_key(&g) {
             self.moderation.menu = None;
             return;
@@ -648,8 +651,26 @@ impl RustCord {
             Vec::new()
         };
 
+        let voice_channels: Vec<(Id, String)> = if their_voice.is_some() && has(permissions::MOVE_MEMBERS) {
+            self.store
+                .channel_rows(g)
+                .into_iter()
+                .filter_map(|row| match row {
+                    crate::store::ChannelRow::Channel { id, name, kind, .. }
+                        if discord::model::channel_kind::is_voice(kind) && Some(id) != their_voice =>
+                    {
+                        Some((id, name))
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut rows = Rows { t: &t, pick: None, other_hovered: false, any: false, new_group: false };
         let mut roles_row: Option<Response> = None;
+        let mut move_to_row: Option<Response> = None;
         let area = egui::Area::new(egui::Id::new("member_menu")).order(Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
             super::ctx_menu_frame(&t).show(ui, |ui| {
                 ui.set_width(MENU_W - 16.0);
@@ -715,6 +736,15 @@ impl RustCord {
                     if has(permissions::DEAFEN_MEMBERS) {
                         rows.check(ui, "Server Deafen", flags.server_deaf, Pick::ServerDeaf(!flags.server_deaf));
                     }
+                    if !voice_channels.is_empty() {
+                        rows.begin(ui);
+                        let fill = ui.painter().add(egui::Shape::Noop);
+                        let r = super::ctx_row(ui, rows.t, None, "Move to", Some(icon::CHEVRON), false, true);
+                        if move_to_at.is_some() && !r.hovered() {
+                            ui.painter().set(fill, egui::Shape::rect_filled(r.rect, 4.0, rows.t.bg_hover));
+                        }
+                        move_to_row = Some(r);
+                    }
                     if has(permissions::MOVE_MEMBERS) || is_me {
                         rows.item(ui, None, "Disconnect", true, Pick::Disconnect);
                     }
@@ -742,17 +772,26 @@ impl RustCord {
         let main_rect = area.response.rect;
         let mut pick = rows.pick;
 
-        // The Roles submenu opens on hover and stays until another row is.
+        // The Roles / Move To submenus open on hover and stay until another row is.
         let mut sub_at = roles_at;
+        let mut move_sub_at = move_to_at;
         if let Some(r) = &roles_row {
             if r.hovered() || r.clicked() {
                 sub_at = Some(r.rect.top());
+                move_sub_at = None;
+            }
+        }
+        if let Some(r) = &move_to_row {
+            if r.hovered() || r.clicked() {
+                move_sub_at = Some(r.rect.top());
+                sub_at = None;
             }
         }
         if rows.other_hovered {
             sub_at = None;
+            move_sub_at = None;
         }
-        if sub_at.is_some() && roles_at.is_none() {
+        if (sub_at.is_some() && roles_at.is_none()) || (move_sub_at.is_some() && move_to_at.is_none()) {
             ctx.request_repaint();
         }
         // (Drawn from the frame after it opens: the role list is built then.)
@@ -777,6 +816,24 @@ impl RustCord {
             });
             ctx.move_to_top(sub.response.layer_id);
             sub_rect = Some(sub.response.rect);
+        } else if let (Some(top), false) = (move_sub_at, voice_channels.is_empty()) {
+            let right = main_rect.right() - 4.0 + SUB_W <= ctx.screen_rect().right();
+            let (pivot, at) = if right { (Align2::LEFT_TOP, pos2(main_rect.right() - 4.0, top - 9.0)) } else { (Align2::RIGHT_TOP, pos2(main_rect.left() + 4.0, top - 9.0)) };
+            let sub = egui::Area::new(egui::Id::new("member_menu_move_to")).order(Order::Foreground).pivot(pivot).fixed_pos(at).constrain(true).show(ctx, |ui| {
+                super::ctx_menu_frame(&t).show(ui, |ui| {
+                    ui.set_width(SUB_W - 16.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        for (ch_id, ch_name) in &voice_channels {
+                            if super::ctx_row(ui, &t, Some(icon::VOICE), ch_name, None, false, true).clicked() {
+                                pick = Some(Pick::MoveTo(*ch_id));
+                            }
+                        }
+                    });
+                });
+            });
+            ctx.move_to_top(sub.response.layer_id);
+            sub_rect = Some(sub.response.rect);
         }
 
         // Click elsewhere or Escape closes it.
@@ -786,6 +843,7 @@ impl RustCord {
         let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if let Some(m) = self.moderation.menu.as_mut() {
             m.roles = sub_at;
+            m.move_to = move_sub_at;
         }
         // Volume, mute and role ticks keep the menu open, like Discord's.
         let keep = matches!(pick, Some(Pick::Volume(..) | Pick::StreamVolume(..) | Pick::LocalMute | Pick::Role(..) | Pick::ServerMute(_) | Pick::ServerDeaf(_) | Pick::SelfDeafen));
@@ -849,6 +907,7 @@ impl RustCord {
             }
             Pick::ServerMute(on) => self.mod_send(Op::Quiet("change their server mute"), Method::PATCH, member, Some(json!({ "mute": on })), ""),
             Pick::ServerDeaf(on) => self.mod_send(Op::Quiet("change their server deafen"), Method::PATCH, member, Some(json!({ "deaf": on })), ""),
+            Pick::MoveTo(ch) => self.mod_send(Op::Quiet("move them"), Method::PATCH, member, Some(json!({ "channel_id": ch.to_string() })), ""),
             Pick::Disconnect => {
                 if Some(uid) == self.store.me_id() {
                     self.leave_voice();

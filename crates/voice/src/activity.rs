@@ -48,7 +48,9 @@ impl InputGate {
         let closing = self.remaining > 0;
         let held = threshold == i16::MIN;
         let threshold = f32::from(threshold.clamp(-80, 0)) - if closing { 3.0 } else { 0.0 };
-        if level_db(frame) > threshold {
+        if held {
+            self.remaining = 1;
+        } else if level_db(frame) > threshold {
             self.remaining = 10;
         } else {
             self.remaining = self.remaining.saturating_sub(1);
@@ -91,7 +93,9 @@ impl InputGate {
 }
 
 pub(crate) fn hold_at(energy: f32, previous: u8, threshold: i16) -> u8 {
-    if energy.is_finite()
+    if threshold == i16::MIN && energy.is_finite() && energy > 0.0 {
+        10
+    } else if energy.is_finite()
         && energy > 960.0 * 10.0_f32.powf(f32::from(threshold.clamp(-80, 0)) / 10.0)
     {
         10

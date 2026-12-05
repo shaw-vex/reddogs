@@ -111,14 +111,16 @@ pub enum Command {
     FetchNitro,
     /// Ask the gateway to put us in (or take us out of: `channel` None) a
     /// voice channel: op 4.
-    VoiceState { guild: Option<Id>, channel: Option<Id>, mute: bool, deaf: bool },
+    VoiceState { guild: Option<Id>, channel: Option<Id>, mute: bool, deaf: bool, wire: Option<(bool, bool)> },
     /// Both halves of the voice credentials arrived: start the call.
     /// `gen` tags the call's events, so a replaced call's late events are ignored.
     VoiceConnect { gen: u64, user: Id, session_id: String, token: String, endpoint: String, server: Id, channel: Id },
     /// End the call (the op 4 to leave is sent separately).
     VoiceDisconnect,
     /// Mute / deafen changed: applied to the running call and sent as one voice state.
-    VoiceSelfState { mute: bool, deaf: bool },
+    VoiceSelfState { mute: bool, deaf: bool, wire: Option<(bool, bool)> },
+    /// Translate a message using the Translator Rencord plugin.
+    Translate { channel: Id, msg: Id, text: String, target: String },
     /// Look at what your Spotify is playing and put it in (or take it out of) your
     /// presence. `share`: "Share your detected activities" is on.
     SpotifyPoll { share: bool, user: Id, fresh: bool },
@@ -240,6 +242,8 @@ pub enum Event {
     Quests(Result<(discord::commerce::QuestList, Option<u64>), String>),
     Shop(Result<discord::commerce::Shop, String>),
     Nitro(Result<Vec<discord::commerce::Subscription>, String>),
+    /// Translated text for a message (from the Translator plugin).
+    Translated { msg: Id, result: Result<String, String> },
     /// Answer to `Command::Api`.
     Api { tag: String, result: Result<serde_json::Value, String> },
     /// Something happened in the voice call (with its `VoiceConnect` generation).
@@ -1069,7 +1073,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::Shop(http.collectibles_shop().await.map_err(|e| format!("{e:#}"))));
                 });
             }
-            Command::VoiceState { guild, channel, mute, deaf } => {
+            Command::VoiceState { guild, channel, mute, deaf, wire } => {
                 voice_where = channel.map(|c| (guild, c, mute, deaf));
                 // (Joining, leaving and rejoining all start without the camera: the
                 // call that was sending it is over.)
@@ -1077,7 +1081,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::Camera(Ok(None)));
                 }
                 if let Some(g) = &gateway {
-                    let _ = g.send(GatewayCommand::Send(voice_state(guild, channel, mute, deaf, false)));
+                    let (wm, wd) = wire.unwrap_or((mute, deaf));
+                    let _ = g.send(GatewayCommand::Send(voice_state(guild, channel, wm, wd, false)));
                 }
             }
             Command::VoiceConnect { gen, user, session_id, token, endpoint, server, channel } => {
@@ -1361,19 +1366,54 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 }
                 em.emit(Event::Camera(result));
             }
-            Command::VoiceSelfState { mute, deaf } => {
+            Command::VoiceSelfState { mute, deaf, wire } => {
                 // The device gates first (what you hear and send changes at once), then one
                 // voice state update tells Discord and everyone else.
                 if let Some(c) = &call {
                     c.set_self_mute(mute);
                     c.set_self_deaf(deaf);
                 }
+                let (wm, wd) = wire.unwrap_or((mute, deaf));
                 if let (Some((guild, channel, _, _)), Some(g)) = (voice_where, &gateway) {
                     voice_where = Some((guild, channel, mute, deaf));
-                    let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), mute, deaf, video_on)));
+                    let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), wm, wd, video_on)));
                 } else {
                     log::warn!("voice: mute/deafen changed but no voice channel is known to the backend");
                 }
+            }
+            Command::Translate { channel: _, msg, text, target } => {
+                let em = em.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = reqwest::Client::builder()
+                            .timeout(std::time::Duration::from_secs(10))
+                            .build()
+                            .map_err(|e| format!("{e:#}"))?;
+                        let resp = client
+                            .get("https://translate.googleapis.com/translate_a/single")
+                            .query(&[("client", "gtx"), ("sl", "auto"), ("tl", target.as_str()), ("dt", "t"), ("q", text.as_str())])
+                            .send()
+                            .await
+                            .and_then(|r| r.error_for_status())
+                            .map_err(|e| format!("{e:#}"))?;
+                        let val: serde_json::Value = resp.json().await.map_err(|e| format!("{e:#}"))?;
+                        let mut out = String::new();
+                        if let Some(segs) = val.get(0).and_then(|v| v.as_array()) {
+                            for seg in segs {
+                                if let Some(s) = seg.get(0).and_then(|v| v.as_str()) {
+                                    out.push_str(s);
+                                }
+                            }
+                        }
+                        if out.trim().is_empty() {
+                            Err("No translation returned".to_string())
+                        } else {
+                            Ok(out)
+                        }
+                    }
+                    .await;
+                    em.emit(Event::Translated { msg, result });
+                });
             }
             Command::SpotifyPlay { track, position_ms } => {
                 let (http, em) = (http.clone(), em.clone());

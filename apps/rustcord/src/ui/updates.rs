@@ -12,12 +12,12 @@ pub const GREEN: Color32 = Color32::from_rgb(0x3d, 0x9e, 0x60);
 const CRITICAL: Color32 = Color32::from_rgb(0xd2, 0x2d, 0x39);
 const CRITICAL_HOVER: Color32 = Color32::from_rgb(0xa9, 0x23, 0x2e);
 
-/// Discord's strings (its desktop app's, in its web client), with RustCord
+/// Discord's strings (its desktop app's, in its web client), with reddogs
 /// for Discord.
 pub const READY: &str = "Update Ready!";
 pub const DOWNLOADING: &str = "Downloading Update";
 const LEAVE_TITLE: &str = "Briefly leave voice?";
-const LEAVE_BODY: &str = "Updating RustCord while in a voice channel will cause you to leave briefly. You\u{2019}re probably going to update anyway but, you know, just warning you.";
+const LEAVE_BODY: &str = "Updating reddogs while in a voice channel will cause you to leave briefly. You\u{2019}re probably going to update anyway but, you know, just warning you.";
 const LEAVE_CONFIRM: &str = "Update anyway!";
 
 fn strong(size: f32) -> FontId {

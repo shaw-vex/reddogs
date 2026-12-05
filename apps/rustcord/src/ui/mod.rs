@@ -85,7 +85,7 @@ impl RustCord {
     pub fn title_bar(&mut self, ctx: &egui::Context) {
         let t = self.theme.clone();
         let location: Option<(Option<String>, String)> = match self.screen {
-            Screen::Login => Some((None, "RustCord".into())),
+            Screen::Login => Some((None, "reddogs".into())),
             Screen::Main => match self.current_guild {
                 Some(crate::app::FAVORITES) => Some((None, "Favourites".into())),
                 // A server without an icon gets its acronym tile, as in Discord.

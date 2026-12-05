@@ -310,7 +310,7 @@ fn locked_row(ui: &mut Ui, t: &Theme, title: &str, desc: &str, why: Locked) {
                 }
             }
             Locked::Soon => {
-                ui.label(RichText::new("Not in RustCord yet").size(13.0).color(t.text_muted));
+                ui.label(RichText::new("Not in reddogs yet").size(13.0).color(t.text_muted));
             }
             Locked::Always => {
                 ui.label(RichText::new("Always on").size(13.0).color(t.text_muted));
@@ -589,7 +589,7 @@ const NAV: &[(&str, &[Page])] = &[
     ),
     ("Other", &[page(SettingsTab::Developer, "Developer", "developer", &[])]),
     (
-        "RustCord",
+        "reddogs",
         &[
             page(SettingsTab::Plugins, "Rencord Plugins", icon::PLUGIN, &[]),
             page(SettingsTab::Themes, "Themes", "appearance", &[]),
@@ -930,7 +930,7 @@ impl RustCord {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
-                    ui.label(RichText::new(concat!("RustCord ", env!("CARGO_PKG_VERSION"))).size(12.0).color(t.text_muted));
+                    ui.label(RichText::new(concat!("reddogs ", env!("CARGO_PKG_VERSION"))).size(12.0).color(t.text_muted));
                 });
                 ui.add_space(16.0);
             });
@@ -1170,7 +1170,7 @@ impl RustCord {
                     self.account_editor(ui, t, 4);
                 }
             }
-            note(ui, t, "One of these is this RustCord: logging it out signs you out here.");
+            note(ui, t, "One of these is this reddogs client: logging it out signs you out here.");
         }
 
         section(ui, t, 2, "Account Status");
@@ -1231,59 +1231,180 @@ impl RustCord {
         };
         let profile = self.profiles.get(&(me.id, None)).and_then(|r| r.as_ref().ok()).cloned();
         self.want_profile(me.id, None);
+        let fmt_hex = |c: Option<u32>| c.map(|v| format!("#{:06x}", v & 0xff_ffff)).unwrap_or_default();
+        let parse_hex_rgb = |s: &str| -> Option<u32> {
+            let s = s.trim().trim_start_matches('#');
+            (s.len() == 6).then(|| u32::from_str_radix(s, 16).ok()).flatten()
+        };
+        let rgb_color = |v: u32| Color32::from_rgb(((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8);
+        let original: [String; 6] = [
+            me.global_name.clone().unwrap_or_default(),
+            profile.as_ref().and_then(|p| p.pronouns()).unwrap_or("").to_string(),
+            profile.as_ref().and_then(|p| p.bio()).unwrap_or("").to_string(),
+            fmt_hex(profile.as_ref().and_then(|p| p.accent_color()).or(me.accent_color)),
+            fmt_hex(profile.as_ref().and_then(|p| p.theme_colors()).map(|(a, _)| a)),
+            fmt_hex(profile.as_ref().and_then(|p| p.theme_colors()).map(|(_, b)| b)),
+        ];
         // Edit buffers live in egui memory until saved.
-        let id = egui::Id::new("settings_profile_edit");
-        let mut edit: (String, String, String) = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| {
-            (
-                me.global_name.clone().unwrap_or_default(),
-                profile.as_ref().and_then(|p| p.pronouns()).unwrap_or("").to_string(),
-                profile.as_ref().and_then(|p| p.bio()).unwrap_or("").to_string(),
-            )
-        });
+        let id = egui::Id::new("settings_profile_edit_v2");
+        let mut edit: [String; 6] = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| original.clone());
+
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(380.0);
-                let field = |ui: &mut Ui, label: &str, text: &mut String, multiline: bool, max: usize| {
+                ui.set_width(360.0);
+                let field = |ui: &mut Ui, label: &str, text: &mut String, multiline: bool, max: usize, hint: &str| {
                     ui.label(RichText::new(label).size(12.0).color(t.header_secondary));
                     ui.add_space(4.0);
                     Frame::none().fill(Color32::from_black_alpha(31)).stroke(Stroke::new(1.0_f32, overlay(0.2))).rounding(8.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
                         let w = ui.available_width();
                         if multiline {
-                            ui.add(TextEdit::multiline(text).frame(false).desired_rows(4).desired_width(w).char_limit(max));
+                            ui.add(TextEdit::multiline(text).frame(false).desired_rows(4).desired_width(w).char_limit(max).hint_text(hint));
                         } else {
-                            ui.add(TextEdit::singleline(text).frame(false).desired_width(w).char_limit(max));
+                            ui.add(TextEdit::singleline(text).frame(false).desired_width(w).char_limit(max).hint_text(hint));
                         }
                     });
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
                 };
-                field(ui, "Display Name", &mut edit.0, false, 32);
-                field(ui, "Pronouns", &mut edit.1, false, 40);
-                field(ui, "About Me", &mut edit.2, true, 190);
+                field(ui, "Display Name", &mut edit[0], false, 32, &me.username);
+                field(ui, "Pronouns", &mut edit[1], false, 40, "Add pronouns");
+                field(ui, "About Me", &mut edit[2], true, 190, "Tell others about yourself");
+
                 ui.label(RichText::new("Avatar").size(12.0).color(t.header_secondary));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, t, "Change Avatar").clicked() {
                         self.pick_avatar();
                     }
+                    if me.avatar.is_some() && secondary_button(ui, t, "Remove Avatar").clicked() {
+                        self.api("us:avatar", reqwest::Method::PATCH, "/users/@me", Some(json!({ "avatar": Value::Null })));
+                    }
                 });
+                ui.add_space(12.0);
+
+                ui.label(RichText::new("Profile Banner (Nitro)").size(12.0).color(t.header_secondary));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, t, "Change Banner").clicked() {
+                        self.pick_banner();
+                    }
+                    let has_banner = profile.as_ref().and_then(|p| p.banner_url()).is_some() || me.banner.is_some();
+                    if has_banner && secondary_button(ui, t, "Remove Banner").clicked() {
+                        self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "banner": Value::Null })));
+                    }
+                });
+                ui.add_space(12.0);
+
+                ui.label(RichText::new("Profile Theme Colors (Hex #RRGGBB)").size(12.0).color(t.header_secondary));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(110.0);
+                        ui.label(RichText::new("Primary").size(11.0).color(t.text_muted));
+                        Frame::none().fill(Color32::from_black_alpha(31)).stroke(Stroke::new(1.0_f32, overlay(0.2))).rounding(6.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
+                            ui.add(TextEdit::singleline(&mut edit[4]).frame(false).desired_width(96.0).char_limit(7).hint_text("#5865f2"));
+                        });
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(110.0);
+                        ui.label(RichText::new("Accent").size(11.0).color(t.text_muted));
+                        Frame::none().fill(Color32::from_black_alpha(31)).stroke(Stroke::new(1.0_f32, overlay(0.2))).rounding(6.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
+                            ui.add(TextEdit::singleline(&mut edit[5]).frame(false).desired_width(96.0).char_limit(7).hint_text("#eb459e"));
+                        });
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(110.0);
+                        ui.label(RichText::new("Banner Color").size(11.0).color(t.text_muted));
+                        Frame::none().fill(Color32::from_black_alpha(31)).stroke(Stroke::new(1.0_f32, overlay(0.2))).rounding(6.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
+                            ui.add(TextEdit::singleline(&mut edit[3]).frame(false).desired_width(96.0).char_limit(7).hint_text("#5865f2"));
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for (name, p, a) in [
+                        ("Reddogs Crimson", "#d92b3a", "#1f0d12"),
+                        ("Midnight Indigo", "#1e1f3b", "#5865f2"),
+                        ("Sakura Cream", "#f7e6ea", "#e89ab2"),
+                        ("Forest Mint", "#143d2e", "#2dc770"),
+                        ("Sunset Ember", "#ff6b3d", "#6e1d4a"),
+                    ] {
+                        let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        let c1 = parse_hex_rgb(p).map(rgb_color).unwrap_or(t.accent);
+                        let c2 = parse_hex_rgb(a).map(rgb_color).unwrap_or(t.bg_secondary);
+                        ui.painter().rect_filled(r, 11.0, c1);
+                        ui.painter().rect_stroke(r.shrink(1.5), 9.5, Stroke::new(3.0_f32, c2));
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name).clicked() {
+                            edit[4] = p.into();
+                            edit[5] = a.into();
+                            edit[3] = p.into();
+                        }
+                    }
+                    if secondary_button(ui, t, "Clear Colors").clicked() {
+                        edit[4].clear();
+                        edit[5].clear();
+                    }
+                });
+                ui.add_space(6.0);
+                note(ui, t, "Avatar decorations, profile effects, and nameplates are unlocked and equipped via Discord's Shop.");
             });
+
             ui.add_space(24.0);
+
+            // Live Profile Card Preview
             ui.vertical(|ui| {
                 ui.label(RichText::new("Preview").size(12.0).color(t.header_secondary));
                 ui.add_space(6.0);
-                let (r, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
-                paint_avatar(ui, r, Some(me.avatar_or_default(160)), me.display_name());
-                ui.add_space(8.0);
-                let name = if edit.0.trim().is_empty() { me.username.clone() } else { edit.0.clone() };
-                ui.label(RichText::new(name).font(strong(20.0)).color(t.header_primary));
-                ui.label(RichText::new(&me.username).size(14.0).color(t.text_normal));
+                let live_primary = parse_hex_rgb(&edit[4]);
+                let live_accent = parse_hex_rgb(&edit[5]).or(live_primary);
+                let live_banner_rgb = parse_hex_rgb(&edit[3]).or(live_primary).unwrap_or(0x5865f2);
+                let card_dark = live_primary.map(super::profile_theme::is_dark).unwrap_or(!t.light);
+                let card_bg = match (live_primary, live_accent) {
+                    (Some(p), _) => {
+                        let over = if card_dark { Color32::BLACK } else { Color32::WHITE };
+                        rgb_color(p).lerp_to_gamma(over, 0.6)
+                    }
+                    _ => t.bg_secondary_alt,
+                };
+                let border_col = live_primary.map(rgb_color).unwrap_or(t.border_subtle);
+                let head_col = if card_dark { Color32::WHITE } else { Color32::from_rgb(0x1e, 0x1f, 0x22) };
+                let body_col = if card_dark { Color32::from_rgb(0xdb, 0xde, 0xe1) } else { Color32::from_rgb(0x31, 0x33, 0x38) };
+                let muted_col = if card_dark { Color32::from_rgb(0x94, 0x9b, 0xa4) } else { Color32::from_rgb(0x5c, 0x5f, 0x66) };
+
+                Frame::none().fill(card_bg).stroke(Stroke::new(2.0_f32, border_col)).rounding(10.0).show(ui, |ui| {
+                    ui.set_width(268.0);
+                    let (banner_rect, _) = ui.allocate_exact_size(vec2(268.0, 96.0), Sense::hover());
+                    if let Some(url) = profile.as_ref().and_then(|p| p.banner_url()) {
+                        ui.put(banner_rect, egui::Image::new(url).fit_to_exact_size(banner_rect.size()).rounding(egui::Rounding { nw: 8.0, ne: 8.0, ..Default::default() }));
+                    } else {
+                        ui.painter().rect_filled(banner_rect, egui::Rounding { nw: 8.0, ne: 8.0, ..Default::default() }, rgb_color(live_banner_rgb));
+                    }
+                    let av_rect = Rect::from_min_size(pos2(banner_rect.left() + 16.0, banner_rect.bottom() - 36.0), vec2(72.0, 72.0));
+                    ui.painter().circle_filled(av_rect.center(), 40.0, card_bg);
+                    paint_avatar(ui, av_rect, Some(me.avatar_or_default(160)), me.display_name());
+                    ui.add_space(44.0);
+                    Frame::none().inner_margin(Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
+                        ui.set_width(236.0);
+                        let name = if edit[0].trim().is_empty() { me.username.clone() } else { edit[0].clone() };
+                        ui.label(RichText::new(name).font(strong(18.0)).color(head_col));
+                        let sub = if edit[1].trim().is_empty() {
+                            me.username.clone()
+                        } else {
+                            format!("{} • {}", me.username, edit[1].trim())
+                        };
+                        ui.label(RichText::new(sub).size(12.5).color(muted_col));
+                        if !edit[2].trim().is_empty() {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("ABOUT ME").size(11.0).strong().color(muted_col));
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(edit[2].trim()).size(13.0).color(body_col));
+                        }
+                    });
+                    ui.add_space(6.0);
+                });
             });
         });
-        let original = (
-            me.global_name.clone().unwrap_or_default(),
-            profile.as_ref().and_then(|p| p.pronouns()).unwrap_or("").to_string(),
-            profile.as_ref().and_then(|p| p.bio()).unwrap_or("").to_string(),
-        );
+
         if edit != original {
             ui.add_space(16.0);
             Frame::none().fill(t.bg_tertiary).rounding(8.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
@@ -1292,12 +1413,45 @@ impl RustCord {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let save = ui.add(Button::new(RichText::new("Save Changes").size(14.0).color(Color32::WHITE)).fill(Color32::from_rgb(0x24, 0x80, 0x46)).rounding(8.0).min_size(vec2(0.0, 32.0)));
                         if save.clicked() {
-                            if edit.0 != original.0 {
-                                let name = edit.0.trim();
-                                self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "global_name": if name.is_empty() { Value::Null } else { Value::String(name.to_string()) } })));
+                            if edit[0] != original[0] || edit[3] != original[3] {
+                                let mut body = serde_json::Map::new();
+                                if edit[0] != original[0] {
+                                    let name = edit[0].trim();
+                                    body.insert("global_name".into(), if name.is_empty() { Value::Null } else { Value::String(name.to_string()) });
+                                }
+                                if edit[3] != original[3] {
+                                    if edit[3].trim().is_empty() {
+                                        body.insert("accent_color".into(), Value::Null);
+                                    } else if let Some(rgb) = parse_hex_rgb(&edit[3]) {
+                                        body.insert("accent_color".into(), json!(rgb));
+                                    } else {
+                                        self.toast("Banner Color must be a 6-digit hex like #5865f2.", true);
+                                    }
+                                }
+                                if !body.is_empty() {
+                                    self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(Value::Object(body)));
+                                }
                             }
-                            if edit.1 != original.1 || edit.2 != original.2 {
-                                self.api("us:profile-patch", reqwest::Method::PATCH, "/users/@me/profile", Some(json!({ "pronouns": edit.1, "bio": edit.2 })));
+                            if edit[1] != original[1] || edit[2] != original[2] || edit[4] != original[4] || edit[5] != original[5] {
+                                let mut body = serde_json::Map::new();
+                                if edit[1] != original[1] {
+                                    body.insert("pronouns".into(), json!(edit[1]));
+                                }
+                                if edit[2] != original[2] {
+                                    body.insert("bio".into(), json!(edit[2]));
+                                }
+                                if edit[4] != original[4] || edit[5] != original[5] {
+                                    if edit[4].trim().is_empty() && edit[5].trim().is_empty() {
+                                        body.insert("theme_colors".into(), Value::Null);
+                                    } else if let (Some(p), Some(a)) = (parse_hex_rgb(&edit[4]), parse_hex_rgb(&edit[5]).or_else(|| parse_hex_rgb(&edit[4]))) {
+                                        body.insert("theme_colors".into(), json!([p, a]));
+                                    } else {
+                                        self.toast("Theme colors must be 6-digit hex codes like #5865f2.", true);
+                                    }
+                                }
+                                if !body.is_empty() {
+                                    self.api("us:profile-patch", reqwest::Method::PATCH, "/users/@me/profile", Some(Value::Object(body)));
+                                }
                             }
                             self.profiles.remove(&(me.id, None));
                             self.profile_requested.remove(&(me.id, None));
@@ -1317,15 +1471,19 @@ impl RustCord {
                             self.store.me = Some(u);
                         }
                     }
+                    self.profiles.remove(&(me.id, None));
+                    self.profile_requested.remove(&(me.id, None));
                     self.toast("Profile saved.", false);
-                    ui.data_mut(|d| d.remove::<(String, String, String)>(id));
+                    ui.data_mut(|d| d.remove::<[String; 6]>(id));
                     return;
                 }
                 Some(Err(e)) => self.toast(format!("Couldn't save your profile: {e}"), true),
                 None => {}
             }
         }
-        ui.data_mut(|d| d.insert_temp(id, edit));
+        if profile.is_some() {
+            ui.data_mut(|d| d.insert_temp(id, edit));
+        }
     }
 
     /// The answer to an account change (see `account_editor`).
@@ -1552,10 +1710,10 @@ impl RustCord {
         }
     }
 
-    /// Pick a picture and make it your avatar.
-    fn pick_avatar(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file() else { return };
-        let Ok(bytes) = std::fs::read(&path) else { return };
+    /// Pick a picture from disk and return it as a base64 `data:` URI.
+    fn pick_image_data_uri() -> Option<String> {
+        let path = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file()?;
+        let bytes = std::fs::read(&path).ok()?;
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
         let mime = match ext.as_str() {
             "jpg" | "jpeg" => "image/jpeg",
@@ -1564,8 +1722,21 @@ impl RustCord {
             _ => "image/png",
         };
         use base64::Engine;
-        let data = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
-        self.api("us:avatar", reqwest::Method::PATCH, "/users/@me", Some(json!({ "avatar": data })));
+        Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+    }
+
+    /// Pick a picture and make it your avatar.
+    fn pick_avatar(&mut self) {
+        if let Some(data) = Self::pick_image_data_uri() {
+            self.api("us:avatar", reqwest::Method::PATCH, "/users/@me", Some(json!({ "avatar": data })));
+        }
+    }
+
+    /// Pick a picture and make it your Nitro profile banner.
+    fn pick_banner(&mut self) {
+        if let Some(data) = Self::pick_image_data_uri() {
+            self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "banner": data })));
+        }
     }
 
     /// One of the two data consents (`usage_statistics`, `personalization`).
@@ -1616,14 +1787,14 @@ impl RustCord {
         self.proto_toggle(ui, t, &[8, 35], "Show my message content from Discoverable channels on web pages", "Allow message content that you send in Discoverable channels to appear on web pages. Admins of Discoverable servers control which channels are Discoverable. These messages will appear as you wrote them, but won't show your username.", true, true, true);
         self.proto_toggle(ui, t, &[19, 1], "Allow my voice to be recorded in Clips", "Allows your voice to be included when someone in the same voice channel uses Clips.", false, true, true);
         self.data_request(ui, t);
-        // RustCord's own: the registry behind the RustCord badge.
-        subheading(ui, t, "RustCord");
+        // RustCord's own: the registry behind the reddogs badge.
+        subheading(ui, t, "reddogs");
         let desc = if crate::registry::url().is_some() {
-            "Shows other RustCord users a RustCord badge on your profile, with how long you've used RustCord and whether you're on it now (not while you're Invisible), and shows you theirs. While on, RustCord tells RustCord's registry server every few minutes that you're using it, and asks it about the profiles you open; the server sees your IP address and a hash of your user ID, which anyone who knows your ID can work out. While off, RustCord doesn't contact it at all."
+            "Shows other reddogs users a reddogs badge on your profile, with how long you've used reddogs and whether you're on it now (not while you're Invisible), and shows you theirs. While on, reddogs tells the registry server every few minutes that you're using it, and asks it about the profiles you open; the server sees your IP address and a hash of your user ID, which anyone who knows your ID can work out. While off, reddogs doesn't contact it at all."
         } else {
-            "Shows other RustCord users a RustCord badge on your profile, with how long you've used RustCord and whether you're on it now. Badges are off in this build."
+            "Shows other reddogs users a reddogs badge on your profile, with how long you've used reddogs and whether you're on it now. Badges are off in this build."
         };
-        if let Some(v) = toggle_row(ui, t, "Show that I use RustCord", desc, self.prefs.share_rustcord) {
+        if let Some(v) = toggle_row(ui, t, "Show that I use reddogs", desc, self.prefs.share_rustcord) {
             self.prefs.share_rustcord = v;
             self.save_prefs();
             self.start_registry(true);
@@ -1803,7 +1974,7 @@ impl RustCord {
             self.prefs.desktop_notifications = v;
             self.save_prefs();
             if v {
-                crate::tray::notify("RustCord", "Notifications are on.");
+                crate::tray::notify("reddogs", "Notifications are on.");
             }
         }
         subheading(ui, t, "Notify me when...");
@@ -2351,7 +2522,7 @@ impl RustCord {
         }
         // Discord's Nitro colour themes.
         subheading(ui, t, "Colour Themes");
-        note(ui, t, "Tints all of RustCord with one of Discord's gradients. The first one follows the theme you picked in Discord.");
+        note(ui, t, "Tints all of reddogs with one of Discord's gradients. The first one follows the theme you picked in Discord.");
         let choice = self.prefs.theme_color.clone();
         let account: Option<crate::style::Gradient> = match self.client_theme.preset.and_then(crate::style::gradient_preset) {
             Some(p) => Some(p.gradient()),
@@ -2392,7 +2563,7 @@ impl RustCord {
             self.save_prefs();
         }
         subheading(ui, t, "Zoom Level");
-        note(ui, t, "Make everything in RustCord bigger or smaller.");
+        note(ui, t, "Make everything in reddogs bigger or smaller.");
         let mut zoom = ui.ctx().zoom_factor() * 100.0;
         let r = ui.add(Slider::new(&mut zoom, 50.0..=200.0).clamping(egui::SliderClamping::Edits).step_by(10.0).suffix("%"));
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
@@ -2401,13 +2572,13 @@ impl RustCord {
             self.save_prefs();
         }
         ui.add_space(12.0);
-        note(ui, t, "Custom themes and QuickCSS are under RustCord → Themes.");
+        note(ui, t, "Custom themes and QuickCSS are under reddogs → Themes.");
         if related(ui, t, "accessibility", "Accessibility", "Change saturation of colours, enable high-contrast mode and more") {
             self.go_settings(SettingsTab::Accessibility);
         }
 
         section(ui, t, 1, "App Icon");
-        note(ui, t, "RustCord has one app icon.");
+        note(ui, t, "reddogs has one app icon.");
 
         section(ui, t, 2, "Messages");
         subheading(ui, t, "Show images, videos and lolcats...");
@@ -2511,7 +2682,7 @@ impl RustCord {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
         ui.painter().rect(rect, 8.0, t.input_bg, Stroke::new(1.0_f32, t.border_subtle));
         if ui.is_rect_visible(rect) {
-            const SAMPLE: &str = "Typing in RustCord can look like this!";
+            const SAMPLE: &str = "Typing in reddogs can look like this!";
             let now = ui.input(|i| i.time);
             let motion = super::animating();
             let total = SAMPLE.chars().count();
@@ -2690,7 +2861,7 @@ impl RustCord {
         }
         let stays = [5u32, 10, 15, 30, 60];
         let at = stays.iter().position(|s| *s == self.prefs.toast_seconds).unwrap_or(0);
-        if let Some(i) = marks_slider(ui, t, "Minimum notification duration", "Keep RustCord's pop-up messages (like \"Link copied.\") on screen for at least this long.", &["5s", "10s", "15s", "30s", "60s"], at) {
+        if let Some(i) = marks_slider(ui, t, "Minimum notification duration", "Keep reddogs's pop-up messages (like \"Link copied.\") on screen for at least this long.", &["5s", "10s", "15s", "30s", "60s"], at) {
             self.prefs.toast_seconds = stays[i];
             self.save_prefs();
         }
@@ -2740,12 +2911,12 @@ impl RustCord {
         if general == 1 {
             section(ui, t, 0, "General");
             if self.tray_available() {
-                if let Some(v) = toggle_row(ui, t, "Minimize RustCord to System Tray", "Clicking X minimizes RustCord instead of closing it completely.", self.prefs.close_to_tray) {
+                if let Some(v) = toggle_row(ui, t, "Minimize reddogs to System Tray", "Clicking X minimizes reddogs instead of closing it completely.", self.prefs.close_to_tray) {
                     self.prefs.close_to_tray = v;
                     self.save_prefs();
                 }
             } else {
-                note(ui, t, "Clicking X closes RustCord: this desktop doesn't show notification-area icons.");
+                note(ui, t, "Clicking X closes reddogs: this desktop doesn't show notification-area icons.");
             }
         }
         section(ui, t, general, "Custom Keybinds");
@@ -2757,7 +2928,7 @@ impl RustCord {
         self.ptt_shortcut_row(ui, t);
 
         section(ui, t, general + 1, "Default Keybinds");
-        note(ui, t, "RustCord's built-in keyboard shortcuts.");
+        note(ui, t, "reddogs's built-in keyboard shortcuts.");
         let groups: &[(&str, &[(&str, &[&str])])] = &[
             (
                 "Chat",
@@ -2778,7 +2949,7 @@ impl RustCord {
                     ("Copy the selected messages", &["CTRL", "C"]),
                 ],
             ),
-            ("Miscellaneous", &[("Close a window or menu", &["ESC"]), ("Reload RustCord", &["CTRL", "R"])]),
+            ("Miscellaneous", &[("Close a window or menu", &["ESC"]), ("Reload reddogs", &["CTRL", "R"])]),
         ];
         for (name, rows) in groups {
             subheading(ui, t, name);
@@ -2965,7 +3136,7 @@ impl RustCord {
     fn plugins_tab(&mut self, ui: &mut Ui, t: &Theme) {
         heading(ui, t, "Rencord Plugins");
         ui.label(
-            RichText::new("RustCord's built-in mod system. Plugins tagged \"Vencord port\" work like the Vencord plugin with the same name.")
+            RichText::new("reddogs's built-in mod system. Plugins tagged \"Vencord port\" work like the Vencord plugin with the same name.")
                 .color(t.text_muted),
         );
         ui.add_space(12.0);
@@ -3004,43 +3175,110 @@ impl RustCord {
             });
             ui.add_space(8.0);
         }
+        let mut fake_deafen_changed = false;
         for (i, on) in toggles {
+            if self.rencord.entries().get(i).is_some_and(|e| e.meta.id == rencord::plugins::fake_deafen::ID) {
+                fake_deafen_changed = true;
+            }
             self.rencord.set_enabled(i, on);
         }
         for (i, key, value) in changes {
+            if self.rencord.entries().get(i).is_some_and(|e| e.meta.id == rencord::plugins::fake_deafen::ID) {
+                fake_deafen_changed = true;
+            }
             self.rencord.set_setting(i, key, value);
         }
+        if fake_deafen_changed {
+            self.voice_mute_changed();
+        }
+        let motion_scale = self
+            .rencord
+            .enabled(rencord::plugins::better_animations::ID)
+            .and_then(|e| e.settings.text("speed").parse::<f32>().ok())
+            .unwrap_or(1.0);
+        super::motion::set_duration_scale(motion_scale);
     }
 
     fn themes_tab(&mut self, ui: &mut Ui, t: &Theme) {
         heading(ui, t, "Themes");
         ui.label(
             RichText::new(
-                "Load a Vencord / BetterDiscord theme from a URL or a local .css file. RustCord applies the theme's \
+                "Load a Vencord / BetterDiscord theme from a URL or a local .css file. reddogs applies the theme's \
                  colour variables (--background-primary, --text-normal, --brand-experiment, …).",
             )
             .color(t.text_muted),
         );
         ui.add_space(10.0);
 
-        let (mut load, mut reset) = (false, false);
+        let (mut load, mut reset, mut browse) = (false, false, false);
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 140.0).max(120.0);
+            let w = (ui.available_width() - 210.0).max(120.0);
             let r = ui.add(TextEdit::singleline(&mut self.theme_input).hint_text("https://…/theme.css   or   C:\\path\\to\\theme.css").desired_width(w));
             load |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             load |= ui.add(Button::new(RichText::new("Load").color(Color32::WHITE)).fill(t.accent)).clicked();
+            browse = ui.button("Browse…").clicked();
             reset = ui.button("Reset").clicked();
         });
+        if browse {
+            if let Some(path) = rfd::FileDialog::new().add_filter("CSS Theme", &["css"]).pick_file() {
+                let s = path.to_string_lossy().to_string();
+                self.theme_input = s.clone();
+                self.load_theme_source(s);
+            }
+        }
         if load {
             let src = self.theme_input.clone();
             self.load_theme_source(src);
         }
         if reset {
             self.clear_theme();
+            self.quick_css_input.clear();
+            self.save_quick_css();
         }
         if !self.theme_status.is_empty() {
             ui.label(RichText::new(&self.theme_status).size(12.0).color(t.text_muted));
         }
+
+        ui.add_space(10.0);
+        subheading(ui, t, "Vencord / BetterDiscord Presets");
+        note(ui, t, "Click a preset to apply it immediately via QuickCSS, or paste any Vencord/BD .theme.css URL above.");
+        const PRESETS: &[(&str, &str)] = &[
+            (
+                "Catppuccin Mocha",
+                ":root {\n  --background-primary: #1e1e2e;\n  --background-secondary: #181825;\n  --background-secondary-alt: #181825;\n  --background-tertiary: #11111b;\n  --background-floating: #181825;\n  --channeltextarea-background: #313244;\n  --text-normal: #cdd6f4;\n  --text-muted: #a6adc8;\n  --header-primary: #cdd6f4;\n  --header-secondary: #bac2de;\n  --brand-experiment: #cba6f7;\n  --text-link: #89b4fa;\n}",
+            ),
+            (
+                "Tokyo Night",
+                ":root {\n  --background-primary: #1a1b26;\n  --background-secondary: #16161e;\n  --background-secondary-alt: #16161e;\n  --background-tertiary: #13131a;\n  --background-floating: #1f2335;\n  --channeltextarea-background: #24283b;\n  --text-normal: #c0caf5;\n  --text-muted: #787c99;\n  --header-primary: #c0caf5;\n  --header-secondary: #a9b1d6;\n  --brand-experiment: #7aa2f7;\n  --text-link: #7dcfff;\n}",
+            ),
+            (
+                "Dracula",
+                ":root {\n  --background-primary: #282a36;\n  --background-secondary: #21222c;\n  --background-secondary-alt: #21222c;\n  --background-tertiary: #191a21;\n  --background-floating: #21222c;\n  --channeltextarea-background: #343746;\n  --text-normal: #f8f8f2;\n  --text-muted: #98a2c7;\n  --header-primary: #f8f8f2;\n  --header-secondary: #bd93f9;\n  --brand-experiment: #bd93f9;\n  --text-link: #8be9fd;\n}",
+            ),
+            (
+                "Nord",
+                ":root {\n  --background-primary: #2e3440;\n  --background-secondary: #292e39;\n  --background-secondary-alt: #272c36;\n  --background-tertiary: #242933;\n  --background-floating: #3b4252;\n  --channeltextarea-background: #3b4252;\n  --text-normal: #eceff4;\n  --text-muted: #9aa5ba;\n  --header-primary: #eceff4;\n  --header-secondary: #d8dee9;\n  --brand-experiment: #88c0d0;\n  --text-link: #81a1c1;\n}",
+            ),
+            (
+                "Midnight OLED",
+                ":root {\n  --background-primary: #000000;\n  --background-secondary: #0a0a0c;\n  --background-secondary-alt: #08080a;\n  --background-tertiary: #050507;\n  --background-floating: #101014;\n  --channeltextarea-background: #141418;\n  --text-normal: #dcddde;\n  --text-muted: #8e9297;\n  --header-primary: #ffffff;\n  --header-secondary: #b9bbbe;\n  --brand-experiment: #5865f2;\n  --text-link: #00aff4;\n}",
+            ),
+            (
+                "Reddogs Crimson",
+                ":root {\n  --background-primary: #160d10;\n  --background-secondary: #120a0d;\n  --background-secondary-alt: #10080a;\n  --background-tertiary: #0b0608;\n  --background-floating: #1d1115;\n  --channeltextarea-background: #24151a;\n  --text-normal: #f2e9eb;\n  --text-muted: #b09399;\n  --header-primary: #ffffff;\n  --header-secondary: #e0b8c0;\n  --brand-experiment: #d92b3a;\n  --text-link: #ff6b78;\n}",
+            ),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for (name, css) in PRESETS {
+                if secondary_button(ui, t, name).clicked() {
+                    self.clear_theme();
+                    self.quick_css_input = (*css).to_string();
+                    self.save_quick_css();
+                    self.theme_status = format!("Applied {name} preset.");
+                }
+            }
+        });
 
         if let Some(report) = &self.theme_report {
             ui.add_space(10.0);
@@ -3094,7 +3332,7 @@ impl RustCord {
             names.push(if listing { "Looking for cameras…".to_string() } else { "No camera found".to_string() });
         }
         let options: Vec<&str> = names.iter().map(String::as_str).collect();
-        if let Some(i) = choice_row(ui, t, "camera_device", "Camera", "The camera RustCord turns on in a call (the camera button in the call's controls).", &options, current) {
+        if let Some(i) = choice_row(ui, t, "camera_device", "Camera", "The camera reddogs turns on in a call (the camera button in the call's controls).", &options, current) {
             if let Some(d) = devices.get(i) {
                 self.voice_ui.prefs.camera_device = Some(d.id.clone());
                 self.voice_ui.prefs.camera_device_name = Some(d.name.clone());
@@ -3188,7 +3426,7 @@ impl RustCord {
             }
         }
         if self.voice_ui.prefs.push_to_talk && self.voice_ui.prefs.ptt_key == 0 {
-            note(ui, t, "Until a shortcut is set, RustCord keeps sending while you speak.");
+            note(ui, t, "Until a shortcut is set, reddogs keeps sending while you speak.");
         }
         ui.add_space(8.0);
     }
@@ -3280,7 +3518,7 @@ impl RustCord {
         ui.add_space(6.0);
         match self.voice_ui.mic_test.as_ref().and_then(|m| m.error()) {
             Some(e) => ui.label(RichText::new(e).size(13.0).color(t.danger)),
-            None => ui.label(RichText::new("Say something: RustCord plays your voice back the way others hear it. The bright part of the meter is what gets sent.").size(13.0).color(t.text_muted)),
+            None => ui.label(RichText::new("Say something: reddogs plays your voice back the way others hear it. The bright part of the meter is what gets sent.").size(13.0).color(t.text_muted)),
         };
 
         ui.add_space(18.0);
@@ -3341,7 +3579,7 @@ impl RustCord {
         subheading(ui, t, "Input Mode");
         let ptt = self.voice_ui.prefs.push_to_talk;
         for (on, title, desc) in [
-            (false, "Voice Activity", "RustCord sends while you speak, above the Input Sensitivity level."),
+            (false, "Voice Activity", "reddogs sends while you speak, above the Input Sensitivity level."),
             (true, "Push to Talk", "Your microphone is sent only while you hold the shortcut, in any app."),
         ] {
             if radio_row(ui, t, title, desc, ptt == on) && ptt != on {
@@ -3428,7 +3666,7 @@ impl RustCord {
             self.voice_ui.prefs.video_hardware_acceleration = v;
             self.voice_ui.changed();
         }
-        if let Some(v) = toggle_row(ui, t, "Debug logging", "Write more detail to RustCord's log file, for tracking down a problem.", self.prefs.debug_logging) {
+        if let Some(v) = toggle_row(ui, t, "Debug logging", "Write more detail to reddogs's log file, for tracking down a problem.", self.prefs.debug_logging) {
             self.prefs.debug_logging = v;
             self.save_prefs();
         }
@@ -3538,31 +3776,36 @@ impl RustCord {
             ui.add(egui::Image::new(super::badges::rustcord_icon()).fit_to_exact_size(vec2(64.0, 64.0)));
             ui.add_space(12.0);
             ui.vertical(|ui| {
-                ui.add_space(10.0);
-                ui.label(RichText::new("RustCord").font(strong(24.0)).color(t.header_primary));
+                ui.add_space(6.0);
+                ui.label(RichText::new("reddogs").font(strong(24.0)).color(t.header_primary));
                 ui.label(RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(14.0).color(t.text_muted));
+                ui.label(RichText::new("Developed by reddogs Team").font(crate::style::medium(14.0)).color(t.text_normal));
             });
         });
         ui.add_space(16.0);
-        ui.label("A native Discord client written in Rust with egui. No Electron, no web runtime.");
+        ui.label("A lightweight, native Discord client written in Rust with egui. No Electron, no web runtime.");
         ui.add_space(8.0);
         ui.label(
-            "Rencord is RustCord's mod system, inspired by Vencord. Turn its plugins on and off under Rencord Plugins.",
+            "Rencord is the built-in mod system, inspired by Vencord. Turn its plugins on and off under Rencord Plugins.",
         );
         ui.add_space(12.0);
         ui.label(
             RichText::new("Unofficial and not endorsed by Discord. Third-party clients are against Discord's Terms of Service; use at your own risk.").color(t.text_muted),
         );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Built on RustCord — Required Notice: Copyright (c) 2026 VRonGitHub (https://github.com/VRonGitHub/RustCord)").size(12.0).color(t.text_muted),
+        );
         divider(ui, t);
         subheading(ui, t, "Updates");
         let Some(updater) = &mut self.updater else {
-            note(ui, t, "This copy of RustCord wasn't installed with RustCordSetup, so it doesn't update itself. New versions are on GitHub.");
+            note(ui, t, "This copy of reddogs wasn't installed with the setup installer, so it doesn't update itself. New versions are on GitHub.");
             if secondary_button(ui, t, "Open Releases").clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(crate::updater::RELEASES_PAGE));
             }
             return;
         };
-        let desc = "New versions are downloaded in the background and installed for the next time RustCord starts. RustCord looks for them on GitHub a minute after it starts and every 6 hours.";
+        let desc = "New versions are downloaded in the background and installed for the next time reddogs starts. reddogs looks for them on GitHub a minute after it starts and every 6 hours.";
         if let Some(on) = toggle_row(ui, t, "Update automatically", desc, updater.enabled()) {
             updater.set_enabled(on);
         }
@@ -3584,16 +3827,16 @@ fn update_status(status: &crate::updater::Status, automatic: bool) -> (String, S
     use crate::updater::Status;
     let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
     match status {
-        Status::Idle if automatic => (concat!("RustCord ", env!("CARGO_PKG_VERSION")).into(), "Not checked for a newer version yet.".into()),
-        Status::Idle => (concat!("RustCord ", env!("CARGO_PKG_VERSION")).into(), "Automatic updates are off.".into()),
+        Status::Idle if automatic => (concat!("reddogs ", env!("CARGO_PKG_VERSION")).into(), "Not checked for a newer version yet.".into()),
+        Status::Idle => (concat!("reddogs ", env!("CARGO_PKG_VERSION")).into(), "Automatic updates are off.".into()),
         Status::Checking => ("Checking for updates\u{2026}".into(), String::new()),
         Status::UpToDate(at) => {
             let clock = if super::hour24() { at.format("%H:%M") } else { at.format("%-I:%M %p") };
-            ("RustCord is up to date".into(), format!("Checked at {clock}."))
+            ("reddogs is up to date".into(), format!("Checked at {clock}."))
         }
-        Status::Downloading { version, done, total } => (format!("Downloading RustCord {version}\u{2026}"), format!("{:.1} of {:.1} MB", mb(*done), mb(*total))),
-        Status::Installing(version) => (format!("Installing RustCord {version}\u{2026}"), String::new()),
-        Status::Ready(version) => (format!("RustCord {version} is ready"), "It's installed and starts the next time RustCord does. Restart to use it now.".into()),
+        Status::Downloading { version, done, total } => (format!("Downloading reddogs {version}\u{2026}"), format!("{:.1} of {:.1} MB", mb(*done), mb(*total))),
+        Status::Installing(version) => (format!("Installing reddogs {version}\u{2026}"), String::new()),
+        Status::Ready(version) => (format!("reddogs {version} is ready"), "It's installed and starts the next time reddogs does. Restart to use it now.".into()),
         Status::Failed(e) => ("Couldn't update".into(), format!("{e}.")),
     }
 }

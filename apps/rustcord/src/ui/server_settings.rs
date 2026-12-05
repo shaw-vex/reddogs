@@ -2328,7 +2328,7 @@ impl RustCord {
         section(ui, t, "UPLOAD REQUIREMENTS");
         for line in [
             "File type: JPEG, PNG, GIF, WEBP",
-            "Recommended file size: 256 KB (RustCord shrinks bigger still images for you)",
+            "Recommended file size: 256 KB (reddogs shrinks bigger still images for you)",
             "Recommended dimensions: 128x128",
             "Naming: Emoji names must be at least 2 characters long and can only contain alphanumeric characters and underscores",
         ] {
