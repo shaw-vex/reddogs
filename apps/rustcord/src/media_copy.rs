@@ -35,7 +35,14 @@ pub fn poll(ctx: &egui::Context) -> Vec<(String, bool)> {
                     let _ = std::thread::Builder::new().name("rustcord-media-copy".into()).spawn(move || {
                         let done = match kind {
                             Kind::Copy => Some(match copy(&bytes) {
-                                Ok(()) => ("Image copied.".to_string(), false),
+                                Ok(is_gif) => (
+                                    if is_gif {
+                                        "GIF frame copied (use Copy Link or ★ for animated GIF).".to_string()
+                                    } else {
+                                        "Image copied.".to_string()
+                                    },
+                                    false,
+                                ),
                                 Err(e) => (format!("Couldn't copy that image: {e}"), true),
                             }),
                             Kind::Save => save(&uri, &bytes),
@@ -61,12 +68,16 @@ pub fn poll(ctx: &egui::Context) -> Vec<(String, bool)> {
 }
 
 /// The picture (an animation's first frame) onto the clipboard, as pixels:
-/// what Discord's "Copy Image" leaves there.
-fn copy(bytes: &[u8]) -> Result<(), String> {
-    let img = crate::net_images::decode_limited(bytes).map_err(|e| e.to_string())?.to_rgba8();
+/// what Discord's "Copy Image" leaves there. Returns `Ok(true)` if animated GIF.
+fn copy(bytes: &[u8]) -> Result<bool, String> {
+    let is_gif = image::guess_format(bytes).is_ok_and(|f| f == image::ImageFormat::Gif);
+    let img = crate::net_images::decode_limited(bytes)
+        .map_err(|_| "Not a directly copyable image; use Copy Link or ★ Favourite".to_string())?
+        .to_rgba8();
     let (width, height) = (img.width() as usize, img.height() as usize);
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    cb.set_image(arboard::ImageData { width, height, bytes: img.into_raw().into() }).map_err(|e| e.to_string())
+    cb.set_image(arboard::ImageData { width, height, bytes: img.into_raw().into() }).map_err(|e| e.to_string())?;
+    Ok(is_gif)
 }
 
 /// The file as Discord sent it, wherever the save dialog says (None: cancelled).

@@ -394,10 +394,25 @@ impl RustCord {
                 _ => super::animated_or_still(ui, e.gif_url().as_deref(), &still, vec2(w, h)),
             };
             let r = ui.add(egui::Image::new(url).fit_to_exact_size(vec2(w, h)).rounding(8.0).sense(Sense::click()));
-            super::note_media(ui, &r, &e.gif_url().unwrap_or_else(|| still.clone()), e.url.as_deref().unwrap_or(&media.url));
-            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            let fav_url = e.url.clone().unwrap_or_else(|| media.url.clone());
+            let fav = discord::settings_proto::FavoriteGif {
+                url: fav_url.clone(),
+                src: e.gif_url().unwrap_or_else(|| media.url.clone()),
+                width: dw as u32,
+                height: dh as u32,
+                format: if e.video.is_some() { 2 } else { 1 },
+                order: 0,
+            };
+            let is_fav = self.is_favorite_gif(&fav.url);
+            let hovered = ui.rect_contains_pointer(r.rect);
+            let star_clicked = super::gif_star_overlay(ui, r.rect, ui.id().with(("gifv_star", m.id.0, idx)), is_fav, hovered);
+            super::note_media(ui, &r, &e.gif_url().unwrap_or_else(|| still.clone()), &fav_url);
+            super::note_gif(ui, &r, fav.clone());
+            if star_clicked {
+                actions.push(UiAction::FavoriteGif(fav));
+            } else if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 let image = e.gif_url().unwrap_or_else(|| still.clone());
-                let link = e.url.clone().unwrap_or_else(|| media.url.clone());
+                let link = fav_url;
                 actions.push(UiAction::View(crate::features::MediaView { image, video, link, size: Some((dw, dh)) }));
             }
             return;
@@ -409,6 +424,40 @@ impl RustCord {
         }
     }
 
+    /// Add Discord's top-right ★ Favourite overlay and right-click GIF metadata
+    /// when `link` or `src` points to a `.gif`. Returns `true` if the star was clicked.
+    pub(super) fn gif_star_for(
+        &self,
+        ui: &Ui,
+        resp: &egui::Response,
+        link: &str,
+        src: &str,
+        width: u32,
+        height: u32,
+        id: egui::Id,
+        actions: &mut Vec<UiAction>,
+    ) -> bool {
+        if !(super::is_gif_url(link) || super::is_gif_url(src)) {
+            return false;
+        }
+        let fav = discord::settings_proto::FavoriteGif {
+            url: link.to_string(),
+            src: src.to_string(),
+            width,
+            height,
+            format: 1,
+            order: 0,
+        };
+        let is_fav = self.is_favorite_gif(&fav.url);
+        let hovered = ui.rect_contains_pointer(resp.rect);
+        super::note_gif(ui, resp, fav.clone());
+        if super::gif_star_overlay(ui, resp.rect, id, is_fav, hovered) {
+            actions.push(UiAction::FavoriteGif(fav));
+            return true;
+        }
+        false
+    }
+
     /// One picture, fitted; a click opens the viewer.
     fn embed_image(&self, ui: &mut Ui, img: &EmbedMedia, max_w: f32, max_h: f32, rounding: f32, actions: &mut Vec<UiAction>) {
         let (dw, dh) = dims(img, (400.0, 300.0));
@@ -417,7 +466,8 @@ impl RustCord {
         let shown = media_sized(ui, img, w, h);
         let r = super::media_image(ui, super::anim(&shown), vec2(w, h), rounding, img.placeholder.as_deref());
         super::note_media(ui, &r, &url, &img.url);
-        if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        let star_clicked = self.gif_star_for(ui, &r, &img.url, &url, dw as u32, dh as u32, ui.id().with(("embed_gif_star", &img.url)), actions);
+        if !star_clicked && r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: img.url.clone(), size: Some((dw, dh)) }));
         }
     }
@@ -782,7 +832,8 @@ impl RustCord {
                             let shown = media_sized(ui, th, w, h);
                             let r = super::media_image(ui, super::anim(&shown), vec2(w, h), 4.0, th.placeholder.as_deref());
                             super::note_media(ui, &r, &url, &th.url);
-                            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            let star_clicked = self.gif_star_for(ui, &r, &th.url, &url, dw as u32, dh as u32, ui.id().with(("thumb_gif_star", &th.url)), actions);
+                            if !star_clicked && r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: th.url.clone(), size: Some((dw, dh)) }));
                             }
                         });

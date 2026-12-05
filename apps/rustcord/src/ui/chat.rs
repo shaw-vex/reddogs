@@ -24,6 +24,8 @@ pub enum UiAction {
     Wave(Id),
     /// "Wave to say hi!" on a server join message (`m.kind == 7`).
     WaveJoin { channel: Id, msg: Id },
+    /// Favourite or unfavourite a GIF in chat.
+    FavoriteGif(discord::settings_proto::FavoriteGif),
     OpenContext { channel: Id, msg: Id, pos: Pos2 },
     Reveal(Id, usize),
     LoadOlder(Id),
@@ -1220,6 +1222,7 @@ impl RustCord {
                     self.api(&tag, reqwest::Method::POST, format!("/channels/{channel}/messages"), Some(body));
                 }
             }
+            UiAction::FavoriteGif(gif) => self.favorite_gif_from_chat(gif),
             UiAction::JumpToNew(ch) => {
                 let Some(n) = self.new_since.filter(|n| n.channel == ch) else { return };
                 self.new_since = Some(crate::app::NewSince { bar: false, ..n });
@@ -2258,6 +2261,27 @@ impl RustCord {
                 };
                 let r = super::media_image(ui, url, vec2(w, h), 8.0, a.placeholder.as_deref());
                 super::note_media(ui, &r, if base.starts_with("bytes://") { base } else { &a.url }, &a.url);
+                let star_clicked = if is_gif {
+                    let fav = discord::settings_proto::FavoriteGif {
+                        url: a.url.clone(),
+                        src: a.url.clone(),
+                        width: a.width.unwrap_or(w as u32),
+                        height: a.height.unwrap_or(h as u32),
+                        format: 1,
+                        order: 0,
+                    };
+                    super::note_gif(ui, &r, fav.clone());
+                    let is_fav = self.is_favorite_gif(&fav.url);
+                    let hovered = ui.rect_contains_pointer(r.rect);
+                    if super::gif_star_overlay(ui, r.rect, egui::Id::new(("att_gif_star", a.id.0)), is_fav, hovered) {
+                        actions.push(UiAction::FavoriteGif(fav));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 // Discord's "ALT" tag: the picture's description on hover.
                 if let Some(alt) = a.description.as_deref().filter(|d| !d.is_empty() && super::IMAGE_ALT.load(std::sync::atomic::Ordering::Relaxed)) {
                     let chip = Rect::from_min_size(pos2(r.rect.left() + 6.0, r.rect.bottom() - 26.0), vec2(34.0, 20.0));
@@ -2265,7 +2289,7 @@ impl RustCord {
                     ui.painter().text(chip.center(), Align2::CENTER_CENTER, "ALT", FontId::new(12.0, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
                     ui.interact(chip, egui::Id::new(("alt", a.id)), Sense::hover()).on_hover_text(alt);
                 }
-                if r.clicked() {
+                if !star_clicked && r.clicked() {
                     // Open in the viewer, at a size that fits a big window.
                     let natural = (a.width.unwrap_or(1200) as f32, a.height.unwrap_or(800) as f32);
                     let (vw, vh) = fit(natural.0, natural.1, 1600.0, 1000.0);
@@ -2538,11 +2562,15 @@ impl RustCord {
     /// line, with no avatar column (a small avatar with "Show user avatars").
     fn compact_row(&self, ui: &mut Ui, m: &Message, color: Color32, forced: bool, editing: &mut Option<EditState>, actions: &mut Vec<UiAction>) {
         let t = &self.theme;
+        let body_below = !is_system(m)
+            && m.content.trim().is_empty()
+            && editing.as_ref().is_none_or(|e| e.msg != m.id)
+            && (!m.embeds.is_empty() || !m.attachments.is_empty() || !m.sticker_items.is_empty());
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add_space(6.0);
             let line = (text_px() * 1.375).round();
-            let (time, _) = ui.allocate_exact_size(vec2(54.0, line), Sense::hover());
+            let (time, _) = ui.allocate_exact_size(vec2(48.0, line), Sense::hover());
             ui.painter().text(time.right_center(), Align2::RIGHT_CENTER, super::short_time(&m.timestamp), FontId::proportional(11.0), t.text_muted);
             let open_profile = |resp: &Response, actions: &mut Vec<UiAction>| {
                 if m.kind == 24 {
@@ -2575,12 +2603,24 @@ impl RustCord {
                 self.role_dot(ui, m);
                 super::bot_badge(ui, t, &m.author);
             }
-            ui.vertical(|ui| {
-                ui.set_max_width((ui.available_width() - 24.0).max(100.0));
-                ui.spacing_mut().item_spacing.y = 3.0;
-                self.message_body(ui, m, color, forced, editing, actions);
-            });
+            if !body_below {
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 16.0).max(100.0));
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    self.message_body(ui, m, color, forced, editing, actions);
+                });
+            }
         });
+        if body_below {
+            ui.horizontal(|ui| {
+                ui.add_space(58.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 16.0).max(100.0));
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    self.message_body(ui, m, color, forced, editing, actions);
+                });
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2595,14 +2635,18 @@ impl RustCord {
         actions: &mut Vec<UiAction>,
     ) {
         let t = &self.theme;
-        let top = ui.cursor().top();
-        let bg = ui.painter().add(Shape::Noop);
         // Discord: each message padded 2 px top and bottom, 17 px more above
-        // a group (the trailing gap below is the list's 3 px item spacing).
-        // (The 16 px is Accessibility → Space Between Message Groups.)
+        // a group (compact stays tight so narrow/voice chats have no big gaps).
         let compact = super::COMPACT.load(std::sync::atomic::Ordering::Relaxed);
         let pad = if compact { 1.0 } else { 2.0 };
-        ui.add_space(if grouped { pad } else { pad + f32::from_bits(super::GROUP_SPACING.load(std::sync::atomic::Ordering::Relaxed)) });
+        let raw_gap = f32::from_bits(super::GROUP_SPACING.load(std::sync::atomic::Ordering::Relaxed));
+        let group_gap = if compact { (raw_gap * 0.25).min(4.0) } else { raw_gap };
+        if !grouped {
+            ui.add_space(group_gap);
+        }
+        let top = ui.cursor().top();
+        let bg = ui.painter().add(Shape::Noop);
+        ui.add_space(pad);
         // (Compact: every message has its time and name, grouped or not.)
         let grouped = grouped && !compact;
         let full_w = ui.available_width();
@@ -4375,6 +4419,7 @@ impl RustCord {
         }
         let Some(cm) = self.context_menu else { return };
         let media = super::menu_media(ctx);
+        let gif_item = super::menu_gif(ctx);
         let Some(m) = self.store.message(cm.channel, cm.msg).cloned() else {
             self.context_menu = None;
             return;
@@ -4412,6 +4457,7 @@ impl RustCord {
             SaveImage,
             CopyMediaLink,
             OpenMediaLink,
+            ToggleFavoriteGif(discord::settings_proto::FavoriteGif),
         }
         let mut choice = None;
 
@@ -4499,21 +4545,31 @@ impl RustCord {
                                 }
                             }
                         }
-                        // On a picture, like Discord: the image itself, then its link.
-                        if media.is_some() {
+                        // On a picture / GIF, like Discord: Favourite (for GIFs), Copy/Save Image, then Link.
+                        if media.is_some() || gif_item.is_some() {
                             menu_separator(ui, &t);
-                            if menu_row(ui, &t, icon::COPY, "Copy Image", false, false).clicked() {
-                                choice = Some(Choice::CopyImage);
+                            if let Some(gif) = &gif_item {
+                                let is_fav = self.is_favorite_gif(&gif.url);
+                                let lbl = if is_fav { "Remove from Favourites" } else { "Add to Favourites" };
+                                if menu_row(ui, &t, icon::STAR, lbl, false, false).clicked() {
+                                    choice = Some(Choice::ToggleFavoriteGif(gif.clone()));
+                                }
                             }
-                            if menu_row(ui, &t, icon::DOWNLOAD, "Save Image", false, false).clicked() {
-                                choice = Some(Choice::SaveImage);
-                            }
-                            menu_separator(ui, &t);
-                            if menu_row(ui, &t, icon::LINK, "Copy Link", false, false).clicked() {
-                                choice = Some(Choice::CopyMediaLink);
-                            }
-                            if menu_row(ui, &t, icon::OPEN_EXTERNAL, "Open Link", false, false).clicked() {
-                                choice = Some(Choice::OpenMediaLink);
+                            if media.is_some() {
+                                if menu_row(ui, &t, icon::COPY, "Copy Image", false, false).clicked() {
+                                    choice = Some(Choice::CopyImage);
+                                }
+                                if menu_row(ui, &t, icon::DOWNLOAD, "Save Image", false, false).clicked() {
+                                    choice = Some(Choice::SaveImage);
+                                }
+                                menu_separator(ui, &t);
+                                let link_lbl = if gif_item.is_some() { "Copy GIF Link" } else { "Copy Link" };
+                                if menu_row(ui, &t, icon::LINK, link_lbl, false, false).clicked() {
+                                    choice = Some(Choice::CopyMediaLink);
+                                }
+                                if menu_row(ui, &t, icon::OPEN_EXTERNAL, "Open Link", false, false).clicked() {
+                                    choice = Some(Choice::OpenMediaLink);
+                                }
                             }
                         }
                         menu_separator(ui, &t);
@@ -4558,6 +4614,7 @@ impl RustCord {
                 Choice::CopyMediaLink => {
                     if let Some((_, link)) = &media {
                         ctx.copy_text(link.clone());
+                        self.toast("Link copied.", false);
                     }
                 }
                 Choice::OpenMediaLink => {
@@ -4565,6 +4622,7 @@ impl RustCord {
                         ctx.open_url(egui::OpenUrl::new_tab(link));
                     }
                 }
+                Choice::ToggleFavoriteGif(gif) => self.favorite_gif_from_chat(gif),
             }
         } else if clicked_away || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.context_menu = None;

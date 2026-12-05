@@ -1059,6 +1059,32 @@ fn thumb_texture(ctx: &egui::Context, placeholder: &str) -> Option<egui::Texture
 /// Where a right-clicked picture waits for the message menu that opens on it.
 const MENU_MEDIA_CLICK: &str = "menu_media_click";
 const MENU_MEDIA: &str = "menu_media";
+const MENU_GIF_CLICK: &str = "menu_gif_click";
+const MENU_GIF: &str = "menu_gif";
+
+/// True when `url`'s path ends with `.gif` (ignoring query string or fragment).
+pub fn is_gif_url(url: &str) -> bool {
+    url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase().ends_with(".gif")
+}
+
+/// Draw a floating Favourite star pill in the top-right corner of a GIF when
+/// hovered or already favourited; returns `true` if clicked.
+pub fn gif_star_overlay(ui: &Ui, rect: Rect, id: egui::Id, is_fav: bool, hovered: bool) -> bool {
+    if !hovered && !is_fav {
+        return false;
+    }
+    let star_rect = Rect::from_min_size(pos2(rect.right() - 32.0, rect.top() + 6.0), vec2(26.0, 26.0));
+    let resp = ui
+        .interact(star_rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if is_fav { "Remove from Favourites" } else { "Add to Favourites" });
+    let fill = Color32::from_black_alpha(if resp.hovered() { 215 } else { 155 });
+    ui.painter().rect_filled(star_rect, 6.0, fill);
+    let glyph = if is_fav { "\u{E735}" } else { "\u{E734}" };
+    let color = if is_fav { Color32::from_rgb(0xf0, 0xb2, 0x32) } else { Color32::WHITE };
+    ui.painter().text(star_rect.center(), Align2::CENTER_CENTER, glyph, icon_font(15.0), color);
+    resp.clicked()
+}
 
 /// A right-click landed on this picture: remember it (the file to copy and
 /// the link to share) for the message menu's Copy Image / Save Image /
@@ -1067,6 +1093,14 @@ pub fn note_media(ui: &Ui, resp: &egui::Response, image: &str, link: &str) {
     if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(resp.rect) {
         let frame = ui.ctx().cumulative_pass_nr();
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(MENU_MEDIA_CLICK), (image.to_string(), link.to_string(), frame)));
+    }
+}
+
+/// A right-click landed on a GIF: remember its metadata for "Add to Favourites".
+pub fn note_gif(ui: &Ui, resp: &egui::Response, gif: discord::settings_proto::FavoriteGif) {
+    if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(resp.rect) {
+        let frame = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(MENU_GIF_CLICK), (gif, frame)));
     }
 }
 
@@ -1079,12 +1113,22 @@ pub fn claim_menu_media(ctx: &egui::Context) {
             Some((image, link, _)) => d.insert_temp(egui::Id::new(MENU_MEDIA), (image, link)),
             None => d.remove::<(String, String)>(egui::Id::new(MENU_MEDIA)),
         }
+        let gclick = d.remove_temp::<(discord::settings_proto::FavoriteGif, u64)>(egui::Id::new(MENU_GIF_CLICK));
+        match gclick.filter(|c| c.1 + 1 >= frame) {
+            Some((gif, _)) => d.insert_temp(egui::Id::new(MENU_GIF), gif),
+            None => d.remove::<discord::settings_proto::FavoriteGif>(egui::Id::new(MENU_GIF)),
+        }
     });
 }
 
 /// The open message menu's picture: (file, link).
 pub fn menu_media(ctx: &egui::Context) -> Option<(String, String)> {
     ctx.data(|d| d.get_temp(egui::Id::new(MENU_MEDIA)))
+}
+
+/// The open message menu's GIF metadata, if the right-click was on a GIF.
+pub fn menu_gif(ctx: &egui::Context) -> Option<discord::settings_proto::FavoriteGif> {
+    ctx.data(|d| d.get_temp(egui::Id::new(MENU_GIF)))
 }
 
 pub fn media_image(ui: &mut Ui, url: String, size: egui::Vec2, rounding: f32, placeholder: Option<&str>) -> egui::Response {

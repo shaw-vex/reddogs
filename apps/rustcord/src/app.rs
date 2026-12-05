@@ -509,6 +509,8 @@ pub struct RustCord {
     pub profile_invites: Vec<(Id, Id)>,
     /// Message translations requested via the Translator Rencord plugin.
     pub translations: HashMap<Id, Result<String, String>>,
+    /// Queued chat GIF favourite toggle while frecency proto loads.
+    pub pending_fav_gif: Option<discord::settings_proto::FavoriteGif>,
 }
 
 /// What `main` starts before the window exists: the saved accounts are read
@@ -777,6 +779,7 @@ impl RustCord {
             remove_friend: None,
             profile_invites: Vec::new(),
             translations: HashMap::new(),
+            pending_fav_gif: None,
         };
 
         app.restore_theme();
@@ -1232,6 +1235,7 @@ impl RustCord {
     // ---- events -----------------------------------------------------------
 
     pub fn pump_events(&mut self) {
+        self.frecency_tick();
         // (What a replaced session still sends is dropped.)
         let events: Vec<Event> = self.backend.rx.try_iter().filter(|(s, _)| s.is_none_or(|s| s == self.session)).map(|(_, e)| e).collect();
         for e in events {
@@ -1580,6 +1584,7 @@ impl RustCord {
                 }
                 self.store.load_ready(&v);
                 self.rencord.set_me(self.store.me_id());
+                self.want_frecency();
                 self.remember_account();
                 log::info!(
                     "cache: showing {} servers and {} channels from the last session ({} ms; {} ms after start) while connecting",
@@ -1618,6 +1623,7 @@ impl RustCord {
                     self.store.relationships.len()
                 );
                 self.rencord.set_me(self.store.me_id());
+                self.want_frecency();
                 // Rich Presence: who games talk to, Discord's "share my activity"
                 // setting, and (after a fresh session) the games' activities again.
                 if let Some(me) = &self.store.me {

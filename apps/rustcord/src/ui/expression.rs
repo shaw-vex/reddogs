@@ -1057,13 +1057,16 @@ impl RustCord {
         self.api("expr:frecency", Method::GET, FRECENCY_PATH, None);
     }
 
-    fn frecency_tick(&mut self) {
+    pub(crate) fn frecency_tick(&mut self) {
         self.emoji_sync_tick();
         if let Some(r) = self.api_take("expr:frecency") {
             match r.map(|v| v["settings"].as_str().map(decode_frecency)) {
                 Ok(Some(Ok(f))) => {
                     self.compose.frecency = Some(f);
                     self.replay_pending_emoji();
+                    if let Some(gif) = self.pending_fav_gif.take() {
+                        self.toggle_favorite_gif(gif);
+                    }
                 }
                 Ok(_) => log::warn!("frecency settings: couldn't decode"),
                 Err(e) => log::warn!("frecency settings: {e}"),
@@ -1097,6 +1100,30 @@ impl RustCord {
                 self.compose.frecency_at = None;
                 self.want_frecency();
             }
+        }
+    }
+
+    /// True if `url` is currently saved in the user's favourite GIFs.
+    pub fn is_favorite_gif(&self, url: &str) -> bool {
+        self.compose.frecency.as_ref().is_some_and(|f| f.is_favorite_gif(url))
+    }
+
+    /// Toggle a GIF from chat / context menu, loading frecency first if needed.
+    pub fn favorite_gif_from_chat(&mut self, gif: FavoriteGif) {
+        if self.demo {
+            let f = self.compose.frecency.get_or_insert_with(Default::default);
+            let add = !f.is_favorite_gif(&gif.url);
+            f.set_favorite_gif(&gif, add);
+            self.toast(if add { "Added to Favourite GIFs." } else { "Removed from Favourite GIFs." }, false);
+            return;
+        }
+        if self.compose.frecency.is_some() {
+            let add = !self.is_favorite_gif(&gif.url);
+            self.toggle_favorite_gif(gif);
+            self.toast(if add { "Added to Favourite GIFs." } else { "Removed from Favourite GIFs." }, false);
+        } else {
+            self.pending_fav_gif = Some(gif);
+            self.want_frecency();
         }
     }
 
