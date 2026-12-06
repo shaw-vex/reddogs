@@ -31,7 +31,7 @@ pub enum TrayAction {
 }
 
 #[cfg(windows)]
-pub use win::{is_foreground, notify, notify_with_icon, remove, round_corners, set_badge, set_window_icons, start, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus};
+pub use win::{foreground_looks_like_game, is_foreground, notify, notify_with_icon, remove, round_corners, set_badge, set_window_icons, start, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus};
 #[cfg(target_os = "linux")]
 pub use linux::{remove, start};
 
@@ -46,6 +46,10 @@ pub fn round_corners(_: isize) {}
 #[cfg(not(windows))]
 pub fn is_foreground(_: isize) -> Option<bool> {
     None
+}
+#[cfg(not(windows))]
+pub fn foreground_looks_like_game(_: isize) -> bool {
+    false
 }
 #[cfg(not(windows))]
 pub fn take_keyboard_focus(_: isize) {}
@@ -508,6 +512,82 @@ mod win {
                 return None;
             }
             Some(fg as isize == hwnd || GetAncestor(fg, GA_ROOTOWNER) as isize == hwnd)
+        }
+    }
+
+    /// True when the user is focused on a fullscreen/borderless game window
+    /// (excluding reddogs, desktop shell, browsers, terminals, and editors).
+    pub fn foreground_looks_like_game(hwnd: isize) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+        }
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() || fg as isize == hwnd || GetAncestor(fg, GA_ROOTOWNER) as isize == hwnd {
+                return false;
+            }
+            if IsIconic(fg) != 0 || IsWindowVisible(fg) == 0 {
+                return false;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid == 0 {
+                return false;
+            }
+            let h = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            let exe = if h != 0 {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+                CloseHandle(h as _);
+                if ok != 0 && len > 0 {
+                    String::from_utf16_lossy(&buf[..len as usize])
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            // Desktop shells, browsers, IDEs, terminals, and media apps are not games.
+            const EXCLUDED: &[&str] = &[
+                "explorer.exe", "shellexperiencehost.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+                "applicationframehost.exe", "systemsettings.exe", "lockapp.exe", "dwm.exe", "taskmgr.exe",
+                "chrome.exe", "msedge.exe", "msedgewebview2.exe", "firefox.exe", "brave.exe", "opera.exe",
+                "vivaldi.exe", "arc.exe", "code.exe", "antigravity.exe", "cursor.exe", "devenv.exe",
+                "powershell.exe", "pwsh.exe", "cmd.exe", "windowsterminal.exe", "wt.exe", "conhost.exe",
+                "notepad.exe", "spotify.exe", "discord.exe", "reddogs.exe", "rustcord.exe", "obs64.exe",
+                "vlc.exe", "mpv.exe",
+            ];
+            if !exe.is_empty() && EXCLUDED.contains(&exe.as_str()) {
+                return false;
+            }
+            let mut wr: RECT = std::mem::zeroed();
+            if GetWindowRect(fg, &mut wr) == 0 {
+                return false;
+            }
+            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if mon.is_null() {
+                return false;
+            }
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) == 0 {
+                return false;
+            }
+            let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+            let mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+            let win_w = wr.right - wr.left;
+            let win_h = wr.bottom - wr.top;
+            // Covers full monitor (fullscreen exclusive or borderless windowed game).
+            win_w >= mon_w - 4 && win_h >= mon_h - 4
         }
     }
 

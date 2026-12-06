@@ -275,6 +275,8 @@ struct CardOut {
     board: bool,
     /// "Listen Along" clicked on someone's Spotify.
     listen_along: bool,
+    /// "Join" clicked on a voice channel card inside someone's profile.
+    join_voice: Option<Id>,
     /// Your server tag's ▾ clicked (where).
     tag_picker: Option<egui::Pos2>,
     /// The banner's Add Friend (true) / Remove Friend (false).
@@ -832,6 +834,49 @@ impl RustCord {
             ui.painter().hline(text_rect.x_range(), text_rect.bottom() - 1.5, Stroke::new(1.0_f32, t.header_primary));
         }
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+
+    /// Shows which Voice Channel & Server someone is currently connected to, with a Join button.
+    fn voice_presence_card(&self, ui: &mut Ui, t: &crate::style::Theme, ch_id: Id) -> Option<Id> {
+        let ch = self.store.channels.get(&ch_id);
+        let ch_name = ch.map(crate::store::Store::channel_label).unwrap_or_else(|| "Voice Channel".into());
+        let guild = ch.and_then(|c| c.guild_id).and_then(|gid| self.store.guilds.get(&gid)).map(|gs| &gs.guild);
+        let guild_name = guild.map(|g| g.name.as_str()).unwrap_or("Direct Message");
+        let already = self.voice.as_ref().is_some_and(|v| v.channel == ch_id);
+        let mut clicked_join = None;
+        Frame::none()
+            .fill(overlay(0.12))
+            .rounding(8.0)
+            .inner_margin(Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(bold("IN VOICE").size(10.5).color(Color32::from_rgb(0x23, 0xa5, 0x5a)));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (icon_r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                    match guild.and_then(|g| g.icon_url(64)) {
+                        Some(url) => egui::Image::new(url).rounding(8.0).paint_at(ui, icon_r),
+                        None => {
+                            ui.painter().rect_filled(icon_r, 8.0, overlay(0.16));
+                            ui.painter().text(icon_r.center(), Align2::CENTER_CENTER, icon::SPEAK, icon_font(16.0), Color32::from_rgb(0x23, 0xa5, 0x5a));
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width((ui.available_width() - 62.0).max(60.0));
+                        ui.label(bold(ch_name).size(13.5).color(t.header_primary));
+                        ui.label(RichText::new(guild_name).size(12.0).color(t.text_muted));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (btn_text, fill) = if already { ("Joined", Color32::from_rgb(0x23, 0xa5, 0x5a)) } else { ("Join", Color32::from_rgb(0x58, 0x65, 0xf2)) };
+                        let b = Button::new(bold(btn_text).size(12.0).color(Color32::WHITE)).fill(fill).rounding(6.0).min_size(vec2(52.0, 26.0));
+                        if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            clicked_join = Some(ch_id);
+                        }
+                    });
+                });
+            });
+        clicked_join
     }
 
     /// One activity as Discord shows it: art, title lines and, for songs and
@@ -1739,6 +1784,14 @@ impl RustCord {
                 }
             }
 
+            // Current voice channel (if they're in voice in any shared server or DM).
+            if expandable {
+                if let Some(vc) = self.store.voice_channel_of(user.id) {
+                    ui.add_space(10.0);
+                    out.join_voice = self.voice_presence_card(ui, t, vc);
+                }
+            }
+
             // What they're doing right now (Discord's popout shows the first
             // activity: a song with its progress, a game…).
             if expandable {
@@ -2061,6 +2114,7 @@ impl RustCord {
         let mut view = None;
         let mut tag_click = None;
         let (mut board, mut listen) = (false, false);
+        let mut join_voice = None;
         let (mut friend, mut mutual_tab, mut more) = (None, None, None);
         let (mut status_react, mut status_reply) = (None, None);
         let footer = Rect::from_min_max(pos2(card.left() + 2.0, card.bottom() - 74.0), card.max - vec2(2.0, 2.0));
@@ -2078,6 +2132,7 @@ impl RustCord {
             tag_click = out.tag;
             board |= out.board;
             listen |= out.listen_along;
+            join_voice = out.join_voice;
             friend = out.friend;
             mutual_tab = out.mutual_tab;
             more = out.more;
@@ -2128,6 +2183,9 @@ impl RustCord {
         }
         if listen {
             self.toggle_listen_along(user.id);
+        }
+        if let Some(ch) = join_voice {
+            self.join_voice(ch);
         }
         if view.is_some() {
             self.viewer = view;
@@ -2221,6 +2279,11 @@ impl RustCord {
         }
         if out.listen_along {
             self.toggle_listen_along(user.id);
+        }
+        if let Some(ch) = out.join_voice.take() {
+            self.profile = None;
+            self.join_voice(ch);
+            return;
         }
         if let Some(add) = out.friend {
             self.friend_click(&user, add);
@@ -3318,19 +3381,31 @@ impl RustCord {
                         }
                     }
                     _ => {
+                        let mut has_any = false;
+                        if let Some(vc) = self.store.voice_channel_of(user.id) {
+                            has_any = true;
+                            if let Some(ch) = self.voice_presence_card(ui, &ct, vc) {
+                                self.full_profile = None;
+                                self.join_voice(ch);
+                                return;
+                            }
+                            ui.add_space(12.0);
+                        }
                         let acts: Vec<discord::model::Activity> = self.store.presences.get(&user.id).map(|p| p.activities.iter().filter(|a| a.kind != 4).cloned().collect()).unwrap_or_default();
                         let recent: Vec<serde_json::Value> = match self.api_results.get(&format!("outbox:{}", user.id)) {
                             Some(Ok(v)) => v["entries"].as_array().cloned().unwrap_or_default(),
                             _ => Vec::new(),
                         };
                         for a in &acts {
+                            has_any = true;
                             listen |= self.activity_card(ui, a, user.id, false);
                             ui.add_space(12.0);
                         }
                         if !recent.is_empty() {
+                            has_any = true;
                             self.recent_activity_ui(ui, &ct, &recent);
                         }
-                        if acts.is_empty() && recent.is_empty() {
+                        if !has_any {
                             ui.add_space((right.height() * 0.3).max(40.0));
                             ui.vertical_centered(|ui| {
                                 ui.label(bold(format!("{name} doesn’t have any activity to share here")).size(17.0).color(t.header_primary));
@@ -3357,6 +3432,11 @@ impl RustCord {
         }
         if listen || out.listen_along {
             self.toggle_listen_along(user.id);
+        }
+        if let Some(ch) = out.join_voice.take() {
+            self.full_profile = None;
+            self.join_voice(ch);
+            return;
         }
         if let Some(n) = out.note.take() {
             self.api_results.insert(format!("note:{}", user.id), Ok(serde_json::json!({ "note": n })));

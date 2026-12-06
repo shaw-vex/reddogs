@@ -1169,10 +1169,11 @@ impl Store {
         if m.author.id == me {
             return false;
         }
-        if m.guild_id.is_none() {
+        let guild = m.guild_id.or_else(|| self.channels.get(&m.channel_id).and_then(|c| c.guild_id));
+        let Some(guild) = guild else {
             return true; // every DM message counts, like Discord's badge
-        }
-        let roles = m.guild_id.and_then(|g| self.my_roles.get(&g));
+        };
+        let roles = self.my_roles.get(&guild);
         m.mentions.iter().any(|u| u.id == me)
             || m.mention_everyone
             || roles.is_some_and(|r| m.mention_roles.iter().any(|id| r.contains(id)))
@@ -2140,5 +2141,29 @@ mod tests {
         assert_eq!(store.voice.get(&Id(100)).map(Vec::as_slice), Some(&[Id(200), Id(201)][..]));
         store.remove_voice_user(Id(100), Id(201));
         assert_eq!(store.voice.get(&Id(100)).map(Vec::as_slice), Some(&[Id(200)][..]));
+    }
+
+    #[test]
+    fn role_name_and_mentions_resolve_when_message_guild_id_is_none() {
+        let mut store = Store::default();
+        store.me = Some(User { id: Id(1), ..Default::default() });
+        store.upsert_guild(&json!({
+            "id": "10",
+            "name": "Eclipse Roleplay",
+            "roles": [{ "id": "555", "name": "Citizens", "color": 0x3498db }],
+            "channels": [{ "id": "100", "type": 0, "name": "server-status" }],
+            "members": [{ "user": { "id": "1", "username": "me" }, "roles": ["555"] }]
+        }));
+        assert_eq!(store.role_name(Some(Id(10)), Id(555)).as_deref(), Some("Citizens"));
+        let msg: Message = serde_json::from_value(json!({
+            "id": "900",
+            "channel_id": "100",
+            "author": { "id": "2", "username": "mod" },
+            "content": "<@&555>",
+            "mention_roles": ["555"]
+        }))
+        .unwrap();
+        assert!(msg.guild_id.is_none());
+        assert!(store.mentions_me(&msg));
     }
 }

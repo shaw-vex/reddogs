@@ -2505,7 +2505,8 @@ impl RustCord {
             let inner = &tail[1..end];
             let id = |s: &str| s.parse::<u64>().ok().map(Id);
             let replaced = if let Some(r) = inner.strip_prefix("@&") {
-                id(r).map(|r| format!("@{}", self.store.role_name(m.guild_id, r).unwrap_or_else(|| "deleted-role".into())))
+                let gid = self.guild_of(m);
+                id(r).map(|r| format!("@{}", self.store.role_name(gid, r).unwrap_or_else(|| "deleted-role".into())))
             } else if let Some(u) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')) {
                 id(u).map(|u| format!("@{}", self.user_name(m, u)))
             } else if let Some(c) = inner.strip_prefix('#') {
@@ -2577,7 +2578,7 @@ impl RustCord {
                     return;
                 }
                 if resp.hovered() {
-                    self.profiles_wanted.borrow_mut().push((m.author.id, m.guild_id));
+                    self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
                     let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
@@ -2749,7 +2750,7 @@ impl RustCord {
                 }
                 // Hovering a name / avatar fetches the profile ahead of the click.
                 if resp.hovered() {
-                    self.profiles_wanted.borrow_mut().push((m.author.id, m.guild_id));
+                    self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
                     let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
@@ -3503,7 +3504,7 @@ impl RustCord {
                     Inline::Link { text, style, .. } => measure(text, FontId::new(size, crate::style::markup_family(style.bold, style.italic))),
                     Inline::User(id) => chip(format!("@{}", self.user_name(m, *id))),
                     Inline::Channel(id) => chip(self.store.channel_name(*id)) + size + 2.0,
-                    Inline::Role(id) => chip(format!("@{}", self.store.role_name(m.guild_id, *id).unwrap_or_else(|| "deleted-role".into()))),
+                    Inline::Role(id) => chip(format!("@{}", self.store.role_name(self.guild_of(m), *id).unwrap_or_else(|| "deleted-role".into()))),
                     Inline::Everyone(word) => chip(word.to_string()),
                     Inline::Command(name) => chip(format!("/{name}")),
                     Inline::Nav(label) => chip(label.to_string()),
@@ -3677,9 +3678,10 @@ impl RustCord {
                         }
                     }
                     Inline::Role(id) => {
-                        let name = self.store.role_name(m.guild_id, *id).unwrap_or_else(|| "deleted-role".into());
+                        let gid = self.guild_of(m);
+                        let name = self.store.role_name(gid, *id).unwrap_or_else(|| "deleted-role".into());
                         // Coloured roles tint their mention.
-                        let rc = self.store.role_color(self.guild_of(m), &[*id]).filter(|c| *c != 0).map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+                        let rc = self.store.role_color(gid, &[*id]).filter(|c| *c != 0).map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
                         mention_chip_with(ui, t, None, format!("@{name}"), size, rc, false);
                     }
                     Inline::Everyone(word) => {

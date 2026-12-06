@@ -574,6 +574,7 @@ const NAV: &[(&str, &[Page])] = &[
         "Experience",
         &[
             page(SettingsTab::VoiceVideo, "Voice & Video", "voice", &["Voice", "Camera", "Streaming", "Sounds", "Soundboard", "Advanced"]),
+            page(SettingsTab::GameOverlay, "Game Overlay", "activity", &["Overlay", "Voice Widget", "Appearance"]),
             page(SettingsTab::Appearance, "Appearance", "appearance", &["Theme", "App Icon", "Messages", "Chat Box", "Typing Effects", "Search", "Streamer Mode"]),
             page(SettingsTab::Accessibility, "Accessibility", "accessibility", &["Text Readability", "Visual Density", "Colour & Contrast", "Reduced Motion", "Audio & Screen Reader"]),
             page(SettingsTab::System, "System", "system", SYSTEM_SECTIONS),
@@ -975,6 +976,7 @@ impl RustCord {
                             SettingsTab::GiftInventory => self.gifts_tab(ui, &t),
                             SettingsTab::Billing => self.billing_tab(ui, &t),
                             SettingsTab::VoiceVideo => self.voice_tab(ui, &t),
+                            SettingsTab::GameOverlay => self.game_overlay_tab(ui, &t),
                             SettingsTab::Appearance => self.appearance_tab(ui, &t),
                             SettingsTab::Accessibility => self.accessibility_tab(ui, &t),
                             SettingsTab::System => self.system_tab(ui, &t),
@@ -3993,45 +3995,16 @@ impl RustCord {
         note(ui, t, "Control how loud sounds are for you personally.");
         web(ui, t, "Entrance Sounds", "Choose a Soundboard sound to automatically play whenever you join a voice channel.");
 
-        section(ui, t, 5, "Game & Voice Overlay");
-        if let Some(v) = toggle_row(
+        section(ui, t, 5, "Game Overlay");
+        if button_row(
             ui,
             t,
-            "Enable Voice Overlay",
-            "Shows a translucent always-on-top corner list of who is in voice and speaking while you play games.",
-            self.voice_ui.prefs.overlay_enabled,
+            "Game & Voice Overlay",
+            "Customize when the translucent voice participant overlay appears during games, its corner, avatar size, and opacity.",
+            "Open Game Overlay",
+            ButtonKind::Secondary,
         ) {
-            self.voice_ui.prefs.overlay_enabled = v;
-            self.voice_ui.changed();
-        }
-        if self.voice_ui.prefs.overlay_enabled {
-            if let Some(v) = toggle_row(
-                ui,
-                t,
-                "Always Show Overlay",
-                "Keep the overlay visible even while reddogs itself is focused (off = shows when playing a game or unfocused).",
-                self.voice_ui.prefs.overlay_always,
-            ) {
-                self.voice_ui.prefs.overlay_always = v;
-                self.voice_ui.changed();
-            }
-            ui.horizontal(|ui| {
-                ui.set_height(40.0);
-                ui.label(RichText::new("Overlay Position").font(crate::style::medium(16.0)).color(t.header_primary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let labels = ["Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"];
-                    let cur = usize::from(self.voice_ui.prefs.overlay_corner).min(labels.len() - 1);
-                    ComboBox::from_id_salt("overlay_corner_pick").selected_text(labels[cur]).width(140.0).show_ui(ui, |ui| {
-                        for (i, label) in labels.iter().enumerate() {
-                            if ui.selectable_label(cur == i, *label).clicked() {
-                                self.voice_ui.prefs.overlay_corner = i as u8;
-                                self.voice_ui.changed();
-                            }
-                        }
-                    });
-                });
-            });
-            ui.add_space(6.0);
+            self.go_settings(SettingsTab::GameOverlay);
         }
 
         section(ui, t, 6, "Advanced");
@@ -4077,6 +4050,197 @@ impl RustCord {
             }
             ui.data_mut(|d| d.insert_temp(confirm_id, !sure));
         }
+    }
+
+    /// Settings → Game Overlay: configure transparent floating VC participant overlay like Discord.
+    fn game_overlay_tab(&mut self, ui: &mut Ui, t: &Theme) {
+        section(ui, t, 0, "Overlay");
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Enable In-Game Voice Overlay",
+            "Displays a transparent always-on-top list of voice participants and speaking rings without stealing game focus.",
+            self.voice_ui.prefs.overlay_enabled,
+        ) {
+            self.voice_ui.prefs.overlay_enabled = v;
+            self.voice_ui.changed();
+        }
+
+        ui.add_space(8.0);
+        let modes = [
+            "Only while playing a game (Recommended)",
+            "Whenever reddogs is in the background",
+            "Always show while in voice",
+        ];
+        let cur_mode = usize::from(self.voice_ui.prefs.overlay_mode).min(modes.len() - 1);
+        ui.horizontal(|ui| {
+            ui.set_height(40.0);
+            ui.label(RichText::new("Show Overlay").font(crate::style::medium(16.0)).color(t.header_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ComboBox::from_id_salt("overlay_mode_pick").selected_text(modes[cur_mode]).width(270.0).show_ui(ui, |ui| {
+                    for (i, label) in modes.iter().enumerate() {
+                        if ui.selectable_label(cur_mode == i, *label).clicked() {
+                            self.voice_ui.prefs.overlay_mode = i as u8;
+                            self.voice_ui.changed();
+                        }
+                    }
+                });
+            });
+        });
+        note(ui, t, "In \"Only while playing a game\", the overlay stays hidden on desktop/browser and appears automatically when a fullscreen/borderless game or Rich Presence game is active.");
+
+        section(ui, t, 1, "Voice Widget");
+        ui.label(RichText::new("Overlay Position").font(crate::style::medium(15.0)).color(t.header_primary));
+        ui.add_space(6.0);
+
+        ui.horizontal_top(|ui| {
+            // Interactive 4-corner screen monitor selector (like Discord's Overlay position picker).
+            let (mon, _) = ui.allocate_exact_size(vec2(220.0, 128.0), Sense::hover());
+            ui.painter().rect(mon, 8.0, t.bg_secondary, Stroke::new(1.5_f32, t.border_subtle));
+            let inner = mon.shrink(10.0);
+            ui.painter().rect_filled(inner, 4.0, t.bg_tertiary);
+            for (corner, name, center) in [
+                (0u8, "Top-Left", pos2(inner.left() + 26.0, inner.top() + 18.0)),
+                (1u8, "Top-Right", pos2(inner.right() - 26.0, inner.top() + 18.0)),
+                (2u8, "Bottom-Left", pos2(inner.left() + 26.0, inner.bottom() - 18.0)),
+                (3u8, "Bottom-Right", pos2(inner.right() - 26.0, inner.bottom() - 18.0)),
+            ] {
+                let b = Rect::from_center_size(center, vec2(40.0, 24.0));
+                let r = ui.interact(b, egui::Id::new(("overlay_corner_box", corner)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name);
+                let active = self.voice_ui.prefs.overlay_corner == corner;
+                let fill = if active { t.accent } else if r.hovered() { overlay(0.28) } else { overlay(0.14) };
+                ui.painter().rect(b, 4.0, fill, Stroke::new(1.0_f32, if active { Color32::WHITE } else { overlay(0.24) }));
+                if r.clicked() {
+                    self.voice_ui.prefs.overlay_corner = corner;
+                    self.voice_ui.changed();
+                }
+            }
+
+            ui.add_space(20.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Live Preview").size(12.0).strong().color(t.header_secondary));
+                ui.add_space(4.0);
+                let (prev, _) = ui.allocate_exact_size(vec2(260.0, 128.0), Sense::hover());
+                // Dark game-like gradient backdrop so transparency is clearly visible.
+                ui.painter().rect(prev, 8.0, Color32::from_rgb(0x1f, 0x26, 0x38), Stroke::new(1.0_f32, t.border_subtle));
+                ui.painter().circle_filled(pos2(prev.right() - 38.0, prev.bottom() - 26.0), 34.0, Color32::from_rgba_unmultiplied(0x58, 0x65, 0xf2, 55));
+                let me = self.store.me.clone();
+                let sample = vec![
+                    super::overlay::OverlayUser {
+                        id: Id(1),
+                        name: me.as_ref().map(|u| u.display_name().to_string()).unwrap_or_else(|| "lucas".into()),
+                        avatar: me.as_ref().map(|u| u.avatar_or_default(64)).unwrap_or_default(),
+                        speaking: true,
+                        muted: false,
+                        deafened: false,
+                        streaming: false,
+                        bot: false,
+                    },
+                    super::overlay::OverlayUser {
+                        id: Id(2),
+                        name: "Aavvi MUSIC BOT".into(),
+                        avatar: String::new(),
+                        speaking: true,
+                        muted: false,
+                        deafened: false,
+                        streaming: false,
+                        bot: true,
+                    },
+                    super::overlay::OverlayUser {
+                        id: Id(3),
+                        name: "Teammate".into(),
+                        avatar: String::new(),
+                        speaking: false,
+                        muted: true,
+                        deafened: false,
+                        streaming: false,
+                        bot: false,
+                    },
+                ];
+                let filtered: Vec<_> = sample
+                    .into_iter()
+                    .filter(|u| !self.voice_ui.prefs.overlay_only_speaking || u.speaking)
+                    .collect();
+                super::overlay::paint_overlay_rows(
+                    ui,
+                    pos2(prev.left() + 10.0, prev.top() + 8.0),
+                    220.0,
+                    &filtered,
+                    self.voice_ui.prefs.overlay_large_avatars,
+                    self.voice_ui.prefs.overlay_show_names,
+                    self.voice_ui.prefs.overlay_opacity,
+                );
+            });
+        });
+
+        section(ui, t, 2, "Appearance");
+        ui.horizontal(|ui| {
+            ui.set_height(38.0);
+            ui.label(RichText::new("Avatar Size").font(crate::style::medium(16.0)).color(t.header_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (label, large) in [("Large", true), ("Small", false)] {
+                    let on = self.voice_ui.prefs.overlay_large_avatars == large;
+                    let b = Button::new(RichText::new(label).size(13.5).color(if on { Color32::WHITE } else { t.text_normal }))
+                        .fill(if on { t.accent } else { overlay(0.14) })
+                        .rounding(6.0)
+                        .min_size(vec2(72.0, 28.0));
+                    if ui.add(b).clicked() {
+                        self.voice_ui.prefs.overlay_large_avatars = large;
+                        self.voice_ui.changed();
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.set_height(38.0);
+            ui.label(RichText::new("Display Users").font(crate::style::medium(16.0)).color(t.header_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (label, only) in [("Only While Speaking", true), ("Always", false)] {
+                    let on = self.voice_ui.prefs.overlay_only_speaking == only;
+                    let b = Button::new(RichText::new(label).size(13.5).color(if on { Color32::WHITE } else { t.text_normal }))
+                        .fill(if on { t.accent } else { overlay(0.14) })
+                        .rounding(6.0)
+                        .min_size(vec2(80.0, 28.0));
+                    if ui.add(b).clicked() {
+                        self.voice_ui.prefs.overlay_only_speaking = only;
+                        self.voice_ui.changed();
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.set_height(38.0);
+            ui.label(RichText::new("Display Names").font(crate::style::medium(16.0)).color(t.header_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (label, always) in [("Only While Speaking", false), ("Always", true)] {
+                    let on = self.voice_ui.prefs.overlay_show_names == always;
+                    let b = Button::new(RichText::new(label).size(13.5).color(if on { Color32::WHITE } else { t.text_normal }))
+                        .fill(if on { t.accent } else { overlay(0.14) })
+                        .rounding(6.0)
+                        .min_size(vec2(80.0, 28.0));
+                    if ui.add(b).clicked() {
+                        self.voice_ui.prefs.overlay_show_names = always;
+                        self.voice_ui.changed();
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.set_height(38.0);
+            ui.label(RichText::new("Background Opacity").font(crate::style::medium(16.0)).color(t.header_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut pct = (self.voice_ui.prefs.overlay_opacity * 100.0).round();
+                ui.label(RichText::new(format!("{pct:.0}%")).size(13.5).color(t.text_muted));
+                let r = volume_slider(ui, &mut pct, 85.0, 180.0);
+                if r.changed() {
+                    self.voice_ui.prefs.overlay_opacity = (pct / 100.0).clamp(0.0, 0.85);
+                }
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    self.voice_ui.changed();
+                }
+            });
+        });
     }
 }
 

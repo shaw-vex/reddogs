@@ -137,6 +137,7 @@ enum FriendAction {
     Profile(Id, egui::Pos2),
     Menu(Id, egui::Pos2),
     Guild(Id),
+    JoinVoice(Id),
     Tab(FriendsTab),
     DismissNotice,
 }
@@ -145,7 +146,7 @@ enum FriendAction {
 enum RowSub {
     /// Activity icon, text, and how many more activities (+N).
     Game(&'static str, String, usize),
-    Voice,
+    Voice(String),
     Custom(Option<String>, String),
     Text(String),
 }
@@ -153,19 +154,19 @@ enum RowSub {
 impl RowSub {
     fn paint(&self, ui: &Ui, painter: &egui::Painter, pos: egui::Pos2, color: Color32) {
         let font = FontId::proportional(14.0);
-        let with_icon = |glyph: &str, text: &str| {
-            painter.text(pos2(pos.x + 7.0, pos.y), Align2::CENTER_CENTER, glyph, icon_font(13.0), color);
-            super::paint_text_emoji(ui, painter, pos2(pos.x + 18.0, pos.y), text, font.clone(), color)
+        let with_icon = |glyph: &str, text: &str, fg: Color32| {
+            painter.text(pos2(pos.x + 7.0, pos.y), Align2::CENTER_CENTER, glyph, icon_font(13.0), fg);
+            super::paint_text_emoji(ui, painter, pos2(pos.x + 18.0, pos.y), text, font.clone(), fg)
         };
         match self {
             RowSub::Game(glyph, name, more) => {
-                let r = with_icon(glyph, name);
+                let r = with_icon(glyph, name, color);
                 if *more > 0 {
                     painter.text(pos2(r.right() + 4.0, pos.y), Align2::LEFT_CENTER, format!("+{more}"), font, color);
                 }
             }
-            RowSub::Voice => {
-                with_icon(icon::SPEAK, "In voice");
+            RowSub::Voice(where_text) => {
+                with_icon(icon::SPEAK, where_text, Color32::from_rgb(0x23, 0xa5, 0x5a));
             }
             RowSub::Custom(emoji, text) => {
                 let mut x = pos.x;
@@ -217,6 +218,19 @@ impl RustCord {
     }
 
     fn row_sub(&self, id: Id, status: &str) -> RowSub {
+        if let Some(vc) = self.store.voice_channel_of(id) {
+            let label = match self.store.channels.get(&vc) {
+                Some(ch) => {
+                    let ch_name = crate::store::Store::channel_label(ch);
+                    match ch.guild_id.and_then(|gid| self.store.guilds.get(&gid)) {
+                        Some(gs) => format!("In {ch_name} · {}", gs.guild.name),
+                        None => format!("In {ch_name}"),
+                    }
+                }
+                None => "In voice".into(),
+            };
+            return RowSub::Voice(label);
+        }
         if let Some(p) = self.store.presences.get(&id).filter(|_| status != "offline") {
             let acts: Vec<&Activity> = p.activities.iter().filter(|a| a.kind != 4).collect();
             if let Some(a) = acts.first() {
@@ -227,9 +241,6 @@ impl RustCord {
                     _ => (icon::GAME, a.name.clone()),
                 };
                 return RowSub::Game(glyph, text, acts.len() - 1);
-            }
-            if self.store.voice_channel_of(id).is_some() {
-                return RowSub::Voice;
             }
             if let Some(super::SubLine::Status { custom: Some((emoji, text)), .. }) = super::SubLine::of(p) {
                 return RowSub::Custom(emoji, text);
@@ -317,7 +328,7 @@ impl RustCord {
                 let status = self.store.status_of(r.id).to_string();
                 let sub = match self.row_sub(r.id, &status) {
                     RowSub::Game(_, s, more) => format!("{s}{}", if more > 0 { format!(" +{more}") } else { String::new() }),
-                    RowSub::Voice => "In voice".into(),
+                    RowSub::Voice(s) => s,
                     RowSub::Custom(e, s) => format!("{}{s}", if e.is_some() { "[emoji] " } else { "" }),
                     RowSub::Text(s) => s,
                 };
@@ -547,6 +558,9 @@ impl RustCord {
             Some(FriendAction::Guild(g)) => {
                 self.friends_open = false;
                 self.select_guild(Some(g));
+            }
+            Some(FriendAction::JoinVoice(ch)) => {
+                self.join_voice(ch);
             }
             Some(FriendAction::Tab(tab)) => {
                 self.friends_tab = tab;
@@ -830,7 +844,15 @@ impl RustCord {
                 ui.painter().circle_filled(c, 13.5, t.bg_secondary_alt);
                 paint_avatar(ui, Rect::from_center_size(c, vec2(24.0, 24.0)), Some(user.avatar_or_default(48)), user.display_name());
             }
-            if resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| body.contains(p)) {
+            let here = self.voice.as_ref().is_some_and(|vc| vc.channel == v.channel);
+            let join_rect = Rect::from_center_size(pos2(body.right() - 34.0, icon_r.center().y), vec2(48.0, 24.0));
+            let jr = ui.interact(join_rect, egui::Id::new(("active_vc_join", v.channel.0)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(join_rect, 6.0, if here { Color32::from_rgb(0x23, 0xa5, 0x5a) } else if jr.hovered() { Color32::from_rgb(0x47, 0x52, 0xc4) } else { Color32::from_rgb(0x58, 0x65, 0xf2) });
+            ui.painter().text(join_rect.center(), Align2::CENTER_CENTER, if here { "Joined" } else { "Join" }, strong(11.5), Color32::WHITE);
+            if jr.clicked() {
+                action = Some(FriendAction::JoinVoice(v.channel));
+            }
+            if action.is_none() && resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| body.contains(p)) {
                 action = Some(FriendAction::Guild(guild.id));
             }
         }

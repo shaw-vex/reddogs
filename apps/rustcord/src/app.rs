@@ -54,6 +54,7 @@ pub enum SettingsTab {
     GiftInventory,
     Billing,
     VoiceVideo,
+    GameOverlay,
     Appearance,
     Accessibility,
     System,
@@ -444,7 +445,7 @@ pub struct RustCord {
     /// Your Discord settings (settings-proto), for Settings to read and change.
     pub account_proto: discord::settings_proto::RawSettings,
     /// The main window (0 until it exists), and what its taskbar badge shows.
-    hwnd: isize,
+    pub hwnd: isize,
     badge: crate::tray::Badge,
     badge_at: Option<Instant>,
     /// Where the last Windows notification came from (clicking it goes there).

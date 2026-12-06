@@ -210,12 +210,20 @@ pub struct VoicePrefs {
     pub always_preview_video: bool,
     /// "Video Hardware Acceleration": streams and cameras encoded and decoded on the GPU.
     pub video_hardware_acceleration: bool,
-    /// Show the translucent always-on-top voice participant overlay while in a call.
+    /// Show the translucent always-on-top voice participant overlay.
     pub overlay_enabled: bool,
-    /// Keep the overlay visible even while reddogs itself is focused.
-    pub overlay_always: bool,
+    /// When to show: 0 Only while playing a game, 1 Whenever reddogs is in background, 2 Always while in voice.
+    pub overlay_mode: u8,
     /// Screen corner: 0 Top-Left, 1 Top-Right, 2 Bottom-Left, 3 Bottom-Right.
     pub overlay_corner: u8,
+    /// Show only participants currently speaking instead of everyone in the channel.
+    pub overlay_only_speaking: bool,
+    /// Always show names (true) or only while speaking (false).
+    pub overlay_show_names: bool,
+    /// Avatar size in overlay: false = Small, true = Large.
+    pub overlay_large_avatars: bool,
+    /// Background pill opacity behind each participant row (0.0 = fully transparent .. 0.85).
+    pub overlay_opacity: f32,
 }
 
 impl Default for VoicePrefs {
@@ -248,8 +256,12 @@ impl Default for VoicePrefs {
             always_preview_video: false,
             video_hardware_acceleration: true,
             overlay_enabled: true,
-            overlay_always: false,
+            overlay_mode: 0,
             overlay_corner: 0,
+            overlay_only_speaking: false,
+            overlay_show_names: true,
+            overlay_large_avatars: false,
+            overlay_opacity: 0.18,
         }
     }
 }
