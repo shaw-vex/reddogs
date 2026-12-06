@@ -1,6 +1,7 @@
 //! egui rendering. Each submodule adds `impl RustCord` blocks.
 
 mod call;
+mod overlay;
 mod chat;
 mod chat_placeholder;
 pub mod emoji_frecency;

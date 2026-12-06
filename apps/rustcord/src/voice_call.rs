@@ -210,6 +210,12 @@ pub struct VoicePrefs {
     pub always_preview_video: bool,
     /// "Video Hardware Acceleration": streams and cameras encoded and decoded on the GPU.
     pub video_hardware_acceleration: bool,
+    /// Show the translucent always-on-top voice participant overlay while in a call.
+    pub overlay_enabled: bool,
+    /// Keep the overlay visible even while reddogs itself is focused.
+    pub overlay_always: bool,
+    /// Screen corner: 0 Top-Left, 1 Top-Right, 2 Bottom-Left, 3 Bottom-Right.
+    pub overlay_corner: u8,
 }
 
 impl Default for VoicePrefs {
@@ -241,6 +247,9 @@ impl Default for VoicePrefs {
             camera_device_name: None,
             always_preview_video: false,
             video_hardware_acceleration: true,
+            overlay_enabled: true,
+            overlay_always: false,
+            overlay_corner: 0,
         }
     }
 }
@@ -762,6 +771,7 @@ impl RustCord {
         log::info!("voice: leaving channel {}", v.channel);
         self.voice_cue(crate::audio::Cue::Leave);
         self.backend.send(Command::VoiceDisconnect);
+        self.backend.send(Command::UnsubscribeVoiceGuild);
         let (mute, deaf, wire) = self.effective_voice_flags();
         self.backend.send(Command::VoiceState { guild: v.guild, channel: None, mute, deaf, wire });
     }
@@ -1024,8 +1034,10 @@ impl RustCord {
                 }
             }
             voice::VoiceEvent::Speaking { user_id, speaking } => {
+                let channel = v.channel;
                 if speaking {
                     v.speaking.insert(user_id);
+                    self.store.ensure_voice_user(channel, Id(user_id));
                 } else {
                     v.speaking.remove(&user_id);
                 }
@@ -1041,15 +1053,43 @@ impl RustCord {
                 log::info!("voice: {phase} (call {gen}, {} ms after the join)", v.joined_at.elapsed().as_millis());
                 v.phase = phase;
             }
-            // Others coming and going, once we're in (the roster at join time is silent).
-            // (Discord stays quiet in channels of more than 25 people.)
-            voice::VoiceEvent::UserJoined(_) | voice::VoiceEvent::UserLeft(_) if v.connected => {
-                let people = self.store.voice.get(&v.channel).map_or(0, Vec::len);
-                if people <= 25 {
-                    self.voice_cue(if matches!(e, voice::VoiceEvent::UserJoined(_)) { crate::audio::Cue::UserJoin } else { crate::audio::Cue::UserLeave });
+            // Others coming and going: always reconcile live voice-server roster
+            // into `store.voice` so bots/members whose gateway event was missed still appear;
+            // only play the join/leave chime once connected (and in rooms <= 25).
+            voice::VoiceEvent::UserJoined(uid) => {
+                let (channel, guild, connected) = (v.channel, v.guild, v.connected);
+                let uid_id = Id(uid);
+                self.store.ensure_voice_user(channel, uid_id);
+                if let Some(gid) = guild {
+                    let unknown = self.store.unknown_voice_members(gid);
+                    if !unknown.is_empty() {
+                        for chunk in unknown.chunks(100) {
+                            for u in chunk {
+                                self.store.members_requested.insert((gid, *u));
+                            }
+                            self.backend.send(Command::RequestMembers { guild: gid, users: chunk.to_vec() });
+                        }
+                    }
+                }
+                if connected {
+                    let people = self.store.voice.get(&channel).map_or(0, Vec::len);
+                    if people <= 25 {
+                        self.voice_cue(crate::audio::Cue::UserJoin);
+                    }
                 }
             }
-            voice::VoiceEvent::UserJoined(_) | voice::VoiceEvent::UserLeft(_) => {}
+            voice::VoiceEvent::UserLeft(uid) => {
+                let (channel, connected) = (v.channel, v.connected);
+                if Some(Id(uid)) != self.store.me_id() {
+                    self.store.remove_voice_user(channel, Id(uid));
+                }
+                if connected {
+                    let people = self.store.voice.get(&channel).map_or(0, Vec::len);
+                    if people <= 25 {
+                        self.voice_cue(crate::audio::Cue::UserLeave);
+                    }
+                }
+            }
             voice::VoiceEvent::Disconnected { reason } => {
                 log::info!("voice: disconnected ({reason:?}, call {gen})");
                 match reason {

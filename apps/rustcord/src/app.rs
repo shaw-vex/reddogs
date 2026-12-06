@@ -388,6 +388,11 @@ pub struct RustCord {
     /// Quests page: "Claimed Quests" tab instead of "All Quests".
     pub quests_claimed_tab: bool,
     pub shop: Option<Result<discord::commerce::Shop, String>>,
+    pub shop_orbs: Option<Result<discord::commerce::Shop, String>>,
+    pub shop_orbs_tab: bool,
+    pub shop_confirm_orb: Option<(Id, String, u64, Option<String>)>,
+    pub orb_buying: Option<Id>,
+    pub collectibles: Option<Result<Vec<discord::commerce::OwnedCollectible>, String>>,
     pub nitro: Option<Result<Vec<discord::commerce::Subscription>, String>>,
     /// A video quest playing in the in-app player.
     pub quest_video: Option<crate::quest_video::QuestVideo>,
@@ -714,6 +719,11 @@ impl RustCord {
             orbs: None,
             quests_claimed_tab: false,
             shop: None,
+            shop_orbs: None,
+            shop_orbs_tab: false,
+            shop_confirm_orb: None,
+            orb_buying: None,
+            collectibles: None,
             nitro: None,
             quest_video: None,
             voice: None,
@@ -1494,6 +1504,22 @@ impl RustCord {
                 Err(e) => log::warn!("quests: {e}"),
             },
             Event::Shop(result) => self.shop = Some(result),
+            Event::ShopOrbs(result) => self.shop_orbs = Some(result),
+            Event::OrbBalance(b) => self.orbs = Some(b),
+            Event::Collectibles(result) => self.collectibles = Some(result),
+            Event::OrbRedeemed { name, result } => {
+                self.orb_buying = None;
+                self.shop_confirm_orb = None;
+                match result {
+                    Ok(balance) => {
+                        if let Some(b) = balance {
+                            self.orbs = Some(b);
+                        }
+                        self.toast(format!("Purchased {name}! Equip it in Settings -> Profiles."), false);
+                    }
+                    Err(e) => self.toast(format!("Couldn't buy {name} with Orbs: {e}"), true),
+                }
+            }
             Event::Nitro(result) => self.nitro = Some(result),
             Event::Voice(gen, e) => self.on_voice_event(gen, e),
             Event::Camera(result) => self.on_camera(result),
@@ -1919,6 +1945,11 @@ impl RustCord {
         }
         let channel = remembered.or_else(|| self.store.first_text_channel(guild));
         self.select_channel(channel);
+        if channel.is_none() {
+            if let Some(gid) = guild.filter(|g| *g != FAVORITES) {
+                self.backend.send(Command::SubscribeGuild(gid));
+            }
+        }
     }
 
     /// Reopen the server and channel you had open last time (once the
@@ -4066,6 +4097,7 @@ impl eframe::App for RustCord {
         self.spam_warnings_ui(ctx);
         self.leaving_ui(ctx);
         self.incoming_call_ui(ctx);
+        self.voice_overlay_ui(ctx);
         self.toasts_ui(ctx);
         // Everything floating is drawn: ease in what just opened, out what closed.
         crate::ui::motion::end_frame(ctx);
@@ -4077,6 +4109,8 @@ impl eframe::App for RustCord {
         let lively = !self.toasts.is_empty() || self.store.typing.values().any(|t| !t.is_empty()) || self.voice.is_some() || self.go_live.is_some() || self.watching.is_some();
         let every = if self.audio.is_playing() {
             150
+        } else if self.voice_overlay_active(ctx) {
+            180
         } else if lively {
             1000
         } else {

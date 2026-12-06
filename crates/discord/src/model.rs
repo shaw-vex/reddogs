@@ -431,6 +431,7 @@ pub struct Collectibles {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Nameplate {
+    pub sku_id: Option<Id>,
     pub asset: String,
     pub palette: Option<String>,
     pub label: Option<String>,

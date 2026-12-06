@@ -601,16 +601,29 @@ impl Store {
             }
         }
         // Our roles here (classic READY / GUILD_CREATE list our own member),
-        // needed to hide channels we can't see.
-        if let Some(me) = self.me_id() {
-            for m in g["members"].as_array().into_iter().flatten() {
-                let uid = Id::from_value(&m["user"]["id"]).or_else(|| Id::from_value(&m["user_id"]));
-                if uid == Some(me) {
-                    self.my_roles.insert(id, ids(&m["roles"]));
+        // needed to hide channels we can't see; keep member/user records too.
+        let me = self.me_id();
+        for m in g["members"].as_array().into_iter().flatten() {
+            self.remember_member(id, m);
+            if let Ok(u) = User::deserialize(&m["user"]) {
+                if !u.username.is_empty() && Some(u.id) != me {
+                    self.users.entry(u.id).or_insert(u);
                 }
+            }
+            let uid = Id::from_value(&m["user"]["id"]).or_else(|| Id::from_value(&m["user_id"]));
+            if me.is_some() && uid == me {
+                self.my_roles.insert(id, ids(&m["roles"]));
             }
         }
         self.guilds.insert(id, GuildState { guild, channels: channel_ids });
+        // GUILD_CREATE (when an unavailable server comes online or we join one)
+        // brings its voice roster and presences directly inside `g`.
+        for vs in g["voice_states"].as_array().into_iter().flatten() {
+            self.voice_state_update(vs);
+        }
+        for p in g["presences"].as_array().into_iter().flatten() {
+            self.put_presence(p);
+        }
         // A server not seen before goes in front of the others, as in
         // Discord's client (so of those in no folder, the last listed is first).
         if !self.guild_order.contains(&id) {
@@ -1422,6 +1435,30 @@ impl Store {
         }
     }
 
+    /// Ensure `user` is listed in `channel`'s voice roster (from live voice-server
+    /// Clients Connect / Speaking events when gateway voice state was missed).
+    pub fn ensure_voice_user(&mut self, channel: Id, user: Id) {
+        if self.voice.get(&channel).is_some_and(|l| l.contains(&user)) {
+            return;
+        }
+        for list in self.voice.values_mut() {
+            list.retain(|u| *u != user);
+        }
+        self.voice.retain(|_, l| !l.is_empty());
+        self.voice.entry(channel).or_default().push(user);
+    }
+
+    /// Remove `user` from `channel`'s voice roster (e.g. voice-server Client Disconnect).
+    pub fn remove_voice_user(&mut self, channel: Id, user: Id) {
+        if let Some(list) = self.voice.get_mut(&channel) {
+            list.retain(|u| *u != user);
+        }
+        self.voice.retain(|_, l| !l.is_empty());
+        if self.voice_channel_of(user).is_none() {
+            self.voice_flags.remove(&user);
+        }
+    }
+
     /// People in voice channels of `guild` we have no user / member info for.
     pub fn unknown_voice_members(&self, guild: Id) -> Vec<Id> {
         let gs = match self.guilds.get(&guild) {
@@ -2075,5 +2112,33 @@ mod tests {
         // Idempotent if CHANNEL_DELETE arrives after local removal.
         store.remove_channel(&json!({ "id": "31", "type": 3 }));
         assert_eq!(store.dm_list(), [Id(30)]);
+    }
+
+    #[test]
+    fn guild_create_keeps_voice_bots_and_voice_server_sync() {
+        let mut store = Store::default();
+        store.me = Some(User { id: Id(1), ..Default::default() });
+        store.upsert_guild(&json!({
+            "id": "10",
+            "name": "Music",
+            "channels": [{ "id": "100", "type": 2, "name": "VC" }],
+            "voice_states": [{
+                "user_id": "200",
+                "channel_id": "100",
+                "guild_id": "10",
+                "member": {
+                    "user": { "id": "200", "username": "Aavvi", "bot": true },
+                    "roles": []
+                }
+            }]
+        }));
+        assert_eq!(store.voice.get(&Id(100)).map(Vec::as_slice), Some(&[Id(200)][..]));
+        assert!(store.users[&Id(200)].bot);
+
+        // Live voice-server roster reconciles missing users/bots and departures.
+        store.ensure_voice_user(Id(100), Id(201));
+        assert_eq!(store.voice.get(&Id(100)).map(Vec::as_slice), Some(&[Id(200), Id(201)][..]));
+        store.remove_voice_user(Id(100), Id(201));
+        assert_eq!(store.voice.get(&Id(100)).map(Vec::as_slice), Some(&[Id(200)][..]));
     }
 }

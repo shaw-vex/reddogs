@@ -1186,6 +1186,7 @@ impl RustCord {
             StorePage::Quests => self.backend.send(Command::FetchQuests),
             StorePage::Shop if !matches!(self.shop, Some(Ok(_))) => {
                 self.shop = None;
+                self.shop_orbs = None;
                 self.backend.send(Command::FetchShop);
                 if self.orbs.is_none() {
                     // The Orbs balance comes with the quests.

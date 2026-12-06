@@ -1558,6 +1558,13 @@ impl RustCord {
                                 ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
                                 right = pill.left() - 4.0;
                             }
+                            if user.as_ref().is_some_and(|u| u.bot) {
+                                let g = ui.painter().layout_no_wrap("APP".into(), FontId::new(9.5, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
+                                let pill = Rect::from_min_max(pos2(right - g.size().x - 8.0, r.center().y - 7.5), pos2(right, r.center().y + 7.5));
+                                ui.painter().rect_filled(pill, 4.0, Color32::from_rgb(0x58, 0x65, 0xf2));
+                                ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
+                                right = pill.left() - 4.0;
+                            }
                             let p = ui.painter_at(Rect::from_min_max(row.min, pos2(right, row.bottom())));
                             let fg = if dragging_this {
                                 t.text_muted

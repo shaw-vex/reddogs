@@ -1044,7 +1044,12 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
             Command::FetchQuests | Command::EnrollQuest { .. } => {
                 em.emit(Event::Quests(Err("Quests come from Discord, so they need a real account (this is the demo).".into())));
             }
-            Command::FetchShop => em.emit(Event::Shop(Err("The Shop comes from Discord, so it needs a real account (this is the demo).".into()))),
+            Command::FetchShop => {
+                em.emit(Event::Shop(Err("The Shop comes from Discord, so it needs a real account (this is the demo).".into())));
+                em.emit(Event::ShopOrbs(Ok(Default::default())));
+            }
+            Command::FetchCollectibles => em.emit(Event::Collectibles(Ok(Vec::new()))),
+            Command::RedeemOrbs { name, .. } => em.emit(Event::OrbRedeemed { name, result: Err("Demo mode: nothing is purchased on Discord.".into()) }),
             Command::FetchNitro => em.emit(Event::Nitro(Ok(Vec::new()))),
             Command::VoiceConnect { .. } | Command::VoiceDisconnect | Command::VoiceSelfState { .. } | Command::Camera(_) | Command::SpotifyPoll { .. } | Command::VoiceUserVolume { .. } | Command::VoiceBitrate(_) | Command::GatewaySend(_) | Command::RpcUser(_) | Command::RpcActivities(_) | Command::Translate { .. } => {}
             Command::VoiceState { .. } => em.emit(Event::Error("Voice needs a real account (this is the demo).".into())),
@@ -1155,6 +1160,7 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
             Command::Typing(_)
             | Command::Token(_)
             | Command::SubscribeGuild(_)
+            | Command::UnsubscribeVoiceGuild
             | Command::Logout { .. }
             | Command::EndSession { .. }
             | Command::Ack { .. }

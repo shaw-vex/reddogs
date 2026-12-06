@@ -853,9 +853,43 @@ impl Http {
 
     /// The collectibles Shop's home tab (featured categories and products).
     pub async fn collectibles_shop(&self) -> Result<crate::commerce::Shop> {
-        let path = "/collectibles-shop?tab=home&include_bundles=true&include_dynamic_blocks=true&variants_return_style=2&skip_num_categories=0";
-        let v = self.request(Method::GET, path, None).await?;
+        self.collectibles_shop_tab("home").await
+    }
+
+    /// The collectibles Shop's Orbs Exclusives tab.
+    pub async fn collectibles_shop_orbs(&self) -> Result<crate::commerce::Shop> {
+        self.collectibles_shop_tab("orbs").await
+    }
+
+    async fn collectibles_shop_tab(&self, tab: &str) -> Result<crate::commerce::Shop> {
+        let path = format!("/collectibles-shop?tab={tab}&include_bundles=true&include_dynamic_blocks=true&variants_return_style=2&skip_num_categories=0");
+        let v = self.request(Method::GET, &path, None).await?;
         Ok(serde_json::from_value(v)?)
+    }
+
+    /// Owned collectibles (avatar decorations, profile effects, nameplates).
+    pub async fn collectibles_purchases(&self) -> Result<Vec<crate::commerce::OwnedCollectible>> {
+        let v = self.request(Method::GET, "/users/@me/collectibles-purchases", None).await?;
+        Ok(serde_json::from_value(v)?)
+    }
+
+    /// Purchase / redeem a collectible or Orb Shop SKU using Discord Orbs.
+    pub async fn redeem_orbs(&self, sku_id: Id, expected_amount: u64) -> Result<Value> {
+        use rand::RngCore;
+        let mut b = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut b);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        let uuid = format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        );
+        let body = json!({
+            "checkout_session_id": uuid,
+            "expected_amount": expected_amount,
+            "expected_currency": "discord_orb",
+        });
+        self.request(Method::POST, &format!("/virtual-currency/skus/{sku_id}/redeem"), Some(body)).await
     }
 
     pub async fn subscriptions(&self) -> Result<Vec<crate::commerce::Subscription>> {

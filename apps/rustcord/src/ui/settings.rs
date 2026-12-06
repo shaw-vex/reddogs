@@ -1229,16 +1229,94 @@ impl RustCord {
             ui.spinner();
             return;
         };
-        let profile = self.profiles.get(&(me.id, None)).and_then(|r| r.as_ref().ok()).cloned();
-        self.want_profile(me.id, None);
+        if self.collectibles.is_none() && !self.demo {
+            self.backend.send(crate::backend::Command::FetchCollectibles);
+        }
+
+        // Mode tabs: Main Profile vs Per-server Profiles (matching normal Discord).
+        let srv_state_id = egui::Id::new("settings_profile_guild");
+        let mut selected_guild: Option<Id> = ui.data(|d| d.get_temp(srv_state_id)).unwrap_or(None);
+        let mode_id = egui::Id::new("settings_profile_server_mode");
+        let mut server_mode: bool = ui.data(|d| d.get_temp(mode_id)).unwrap_or(false);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            for (label, on) in [("Main Profile", false), ("Per-server Profiles", true)] {
+                let active = server_mode == on;
+                let (r, resp) = ui.allocate_exact_size(vec2(if on { 130.0 } else { 96.0 }, 28.0), Sense::click());
+                ui.painter().text(r.center_top() + vec2(0.0, 10.0), Align2::CENTER_CENTER, label, if active { crate::style::medium(14.0) } else { FontId::proportional(14.0) }, if active { t.header_primary } else { t.text_muted });
+                if active {
+                    ui.painter().hline(r.x_range(), r.bottom() - 1.0, Stroke::new(2.0_f32, t.accent));
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    server_mode = on;
+                    if on && selected_guild.is_none() {
+                        selected_guild = self.current_guild.filter(|g| *g != crate::app::FAVORITES).or_else(|| self.store.guild_order.first().copied());
+                    }
+                    ui.data_mut(|d| {
+                        d.insert_temp(mode_id, server_mode);
+                        d.insert_temp(srv_state_id, selected_guild);
+                        d.remove::<[String; 6]>(egui::Id::new("settings_profile_edit_v2"));
+                    });
+                }
+            }
+        });
+        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0_f32, t.border_subtle));
+        ui.add_space(12.0);
+
+        let target_guild = if server_mode {
+            let guilds: Vec<(Id, String)> = self
+                .store
+                .guild_order
+                .iter()
+                .filter_map(|id| self.store.guilds.get(id).map(|g| (*id, g.guild.name.clone())))
+                .collect();
+            if guilds.is_empty() {
+                note(ui, t, "Join a server to customize a per-server profile.");
+                return;
+            }
+            if selected_guild.is_none_or(|g| !guilds.iter().any(|(id, _)| *id == g)) {
+                selected_guild = Some(guilds[0].0);
+            }
+            let cur_name = guilds.iter().find(|(id, _)| Some(*id) == selected_guild).map(|(_, n)| n.clone()).unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Choose a Server").size(13.0).color(t.header_secondary));
+                ui.add_space(8.0);
+                egui::ComboBox::from_id_salt("profile_server_pick").selected_text(&cur_name).width(240.0).show_ui(ui, |ui| {
+                    for (gid, gname) in &guilds {
+                        if ui.selectable_label(selected_guild == Some(*gid), gname).clicked() {
+                            selected_guild = Some(*gid);
+                            ui.data_mut(|d| {
+                                d.insert_temp(srv_state_id, selected_guild);
+                                d.remove::<[String; 6]>(egui::Id::new("settings_profile_edit_v2"));
+                            });
+                        }
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            selected_guild
+        } else {
+            None
+        };
+        ui.data_mut(|d| {
+            d.insert_temp(mode_id, server_mode);
+            d.insert_temp(srv_state_id, selected_guild);
+        });
+
+        let profile = self.profiles.get(&(me.id, target_guild)).and_then(|r| r.as_ref().ok()).cloned();
+        self.want_profile(me.id, target_guild);
         let fmt_hex = |c: Option<u32>| c.map(|v| format!("#{:06x}", v & 0xff_ffff)).unwrap_or_default();
         let parse_hex_rgb = |s: &str| -> Option<u32> {
             let s = s.trim().trim_start_matches('#');
             (s.len() == 6).then(|| u32::from_str_radix(s, 16).ok()).flatten()
         };
         let rgb_color = |v: u32| Color32::from_rgb(((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8);
+        let nick_now = target_guild
+            .and_then(|g| self.store.members.get(&(g, me.id)).and_then(|m| m.nick.clone()))
+            .or_else(|| profile.as_ref().and_then(|p| p.guild_member.as_ref().and_then(|m| m.nick.clone())))
+            .unwrap_or_default();
         let original: [String; 6] = [
-            me.global_name.clone().unwrap_or_default(),
+            if target_guild.is_some() { nick_now } else { me.global_name.clone().unwrap_or_default() },
             profile.as_ref().and_then(|p| p.pronouns()).unwrap_or("").to_string(),
             profile.as_ref().and_then(|p| p.bio()).unwrap_or("").to_string(),
             fmt_hex(profile.as_ref().and_then(|p| p.accent_color()).or(me.accent_color)),
@@ -1249,11 +1327,49 @@ impl RustCord {
         let id = egui::Id::new("settings_profile_edit_v2");
         let mut edit: [String; 6] = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| original.clone());
 
+        // Partition owned collectibles by category for the inline pickers.
+        #[derive(Clone)]
+        struct CosmeticChoice {
+            sku: Id,
+            item_id: Id,
+            name: String,
+            preview: String,
+            asset: String,
+        }
+        let mut decos: Vec<CosmeticChoice> = Vec::new();
+        let mut effects: Vec<CosmeticChoice> = Vec::new();
+        let mut nameplates: Vec<CosmeticChoice> = Vec::new();
+        if let Some(Ok(owned)) = &self.collectibles {
+            let mut seen_d = std::collections::HashSet::new();
+            let mut seen_e = std::collections::HashSet::new();
+            let mut seen_n = std::collections::HashSet::new();
+            for c in owned {
+                for it in &c.items {
+                    let Some(url) = it.preview() else { continue };
+                    let label = it.label.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| c.name.clone());
+                    let sku = if it.sku_id.0 != 0 { it.sku_id } else { c.sku_id };
+                    let item_id = it.id.unwrap_or(sku);
+                    let asset = it.asset.clone().unwrap_or_default();
+                    match it.kind {
+                        0 if seen_d.insert(sku) => decos.push(CosmeticChoice { sku, item_id, name: label, preview: url, asset }),
+                        1 if seen_e.insert(item_id) => effects.push(CosmeticChoice { sku, item_id, name: label, preview: url, asset }),
+                        2 if seen_n.insert(sku) => nameplates.push(CosmeticChoice { sku, item_id, name: label, preview: url, asset }),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let picker_id = egui::Id::new("settings_profile_cosmetic_picker");
+        // 0 = none, 1 = decoration, 2 = effect, 3 = nameplate
+        let mut open_picker: u8 = ui.data(|d| d.get_temp(picker_id)).unwrap_or(0);
+        let mut jump_shop = false;
+        let active_effect = profile.as_ref().and_then(|p| p.profile_effect());
+
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(360.0);
+                ui.set_width(370.0);
                 let field = |ui: &mut Ui, label: &str, text: &mut String, multiline: bool, max: usize, hint: &str| {
-                    ui.label(RichText::new(label).size(12.0).color(t.header_secondary));
+                    ui.label(RichText::new(label).size(12.0).strong().color(t.header_secondary));
                     ui.add_space(4.0);
                     Frame::none().fill(Color32::from_black_alpha(31)).stroke(Stroke::new(1.0_f32, overlay(0.2))).rounding(8.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
                         let w = ui.available_width();
@@ -1265,57 +1381,216 @@ impl RustCord {
                     });
                     ui.add_space(12.0);
                 };
-                field(ui, "Display Name", &mut edit[0], false, 32, &me.username);
-                field(ui, "Pronouns", &mut edit[1], false, 40, "Add pronouns");
-                field(ui, "About Me", &mut edit[2], true, 190, "Tell others about yourself");
+                field(ui, if target_guild.is_some() { "SERVER NICKNAME" } else { "DISPLAY NAME" }, &mut edit[0], false, 32, me.display_name());
+                field(ui, "PRONOUNS", &mut edit[1], false, 40, "Add your pronouns");
 
-                ui.label(RichText::new("Avatar").size(12.0).color(t.header_secondary));
+                // Avatar
+                ui.label(RichText::new("AVATAR").size(12.0).strong().color(t.header_secondary));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, t, "Change Avatar").clicked() {
-                        self.pick_avatar();
+                        if let Some(data) = Self::pick_image_data_uri() {
+                            if let Some(gid) = target_guild {
+                                self.api("us:guild-profile", reqwest::Method::PATCH, &format!("/users/@me/guilds/{gid}/profile"), Some(json!({ "avatar": data })));
+                            } else {
+                                self.api("us:avatar", reqwest::Method::PATCH, "/users/@me", Some(json!({ "avatar": data })));
+                            }
+                        }
                     }
                     if me.avatar.is_some() && secondary_button(ui, t, "Remove Avatar").clicked() {
-                        self.api("us:avatar", reqwest::Method::PATCH, "/users/@me", Some(json!({ "avatar": Value::Null })));
+                        if let Some(gid) = target_guild {
+                            self.api("us:guild-profile", reqwest::Method::PATCH, &format!("/users/@me/guilds/{gid}/profile"), Some(json!({ "avatar": Value::Null })));
+                        } else {
+                            self.api("us:avatar", reqwest::Method::PATCH, "/users/@me", Some(json!({ "avatar": Value::Null })));
+                        }
                     }
                 });
                 ui.add_space(12.0);
 
-                ui.label(RichText::new("Profile Banner (Nitro)").size(12.0).color(t.header_secondary));
+                // Avatar Decoration (Discord Shop / owned picker)
+                ui.label(RichText::new("AVATAR DECORATION").size(12.0).strong().color(t.header_secondary));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, t, if open_picker == 1 { "Hide Decorations" } else { "Change Decoration" }).clicked() {
+                        open_picker = if open_picker == 1 { 0 } else { 1 };
+                    }
+                    if me.avatar_decoration_data.is_some() && secondary_button(ui, t, "Remove Decoration").clicked() {
+                        if let Some(gid) = target_guild {
+                            self.api("us:guild-profile", reqwest::Method::PATCH, &format!("/users/@me/guilds/{gid}/profile"), Some(json!({ "avatar_decoration_id": Value::Null })));
+                        } else {
+                            self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "avatar_decoration_id": Value::Null })));
+                        }
+                    }
+                });
+                if open_picker == 1 {
+                    ui.add_space(6.0);
+                    Frame::none().fill(t.bg_secondary).stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(8.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
+                        if decos.is_empty() {
+                            ui.label(RichText::new("No owned Avatar Decorations yet. Earn Orbs in Quests and unlock one in the Shop!").size(12.5).color(t.text_muted));
+                            ui.add_space(6.0);
+                            if secondary_button(ui, t, "Open Shop").clicked() {
+                                jump_shop = true;
+                            }
+                        } else {
+                            let active_sku = me.avatar_decoration_data.as_ref().and_then(|d| d.sku_id);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                for d in &decos {
+                                    let selected = active_sku == Some(d.sku) || me.avatar_decoration_data.as_ref().is_some_and(|a| !d.asset.is_empty() && a.asset == d.asset);
+                                    let (rect, resp) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::click());
+                                    ui.painter().rect(rect, 8.0, t.bg_tertiary, Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, if selected { t.accent } else { overlay(0.16) }));
+                                    let av = rect.shrink(12.0);
+                                    paint_avatar(ui, av, Some(me.avatar_or_default(64)), me.display_name());
+                                    egui::Image::new(d.preview.as_str()).paint_at(ui, av.expand(4.0));
+                                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&d.name).clicked() {
+                                        if let Some(gid) = target_guild {
+                                            self.api("us:guild-profile", reqwest::Method::PATCH, &format!("/users/@me/guilds/{gid}/profile"), Some(json!({ "avatar_decoration_id": d.sku.to_string() })));
+                                        } else {
+                                            self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "avatar_decoration_id": d.sku.to_string() })));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+                ui.add_space(12.0);
+
+                // Profile Effect
+                ui.label(RichText::new("PROFILE EFFECT").size(12.0).strong().color(t.header_secondary));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, t, if open_picker == 2 { "Hide Effects" } else { "Change Effect" }).clicked() {
+                        open_picker = if open_picker == 2 { 0 } else { 2 };
+                    }
+                    if active_effect.is_some() && secondary_button(ui, t, "Remove Effect").clicked() {
+                        if let Some(gid) = target_guild {
+                            self.api("us:guild-profile", reqwest::Method::PATCH, &format!("/users/@me/guilds/{gid}/profile"), Some(json!({ "profile_effect_id": Value::Null })));
+                        } else {
+                            self.api("us:profile-patch", reqwest::Method::PATCH, "/users/@me/profile", Some(json!({ "profile_effect_id": Value::Null })));
+                        }
+                    }
+                });
+                if open_picker == 2 {
+                    ui.add_space(6.0);
+                    Frame::none().fill(t.bg_secondary).stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(8.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
+                        if effects.is_empty() {
+                            ui.label(RichText::new("No owned Profile Effects yet.").size(12.5).color(t.text_muted));
+                            ui.add_space(6.0);
+                            if secondary_button(ui, t, "Open Shop").clicked() {
+                                jump_shop = true;
+                            }
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                                for e in &effects {
+                                    let selected = active_effect == Some(e.sku) || active_effect == Some(e.item_id);
+                                    let (rect, resp) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::click());
+                                    ui.painter().rect(rect, 8.0, t.bg_tertiary, Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, if selected { t.accent } else { overlay(0.16) }));
+                                    egui::Image::new(e.preview.as_str()).rounding(6.0).maintain_aspect_ratio(true).fit_to_exact_size(rect.shrink(4.0).size()).paint_at(ui, rect.shrink(4.0));
+                                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&e.name).clicked() {
+                                        if let Some(gid) = target_guild {
+                                            self.api("us:guild-profile", reqwest::Method::PATCH, &format!("/users/@me/guilds/{gid}/profile"), Some(json!({ "profile_effect_id": e.item_id.to_string() })));
+                                        } else {
+                                            self.api("us:profile-patch", reqwest::Method::PATCH, "/users/@me/profile", Some(json!({ "profile_effect_id": e.item_id.to_string() })));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+                ui.add_space(12.0);
+
+                // Nameplate (Main Profile)
+                if target_guild.is_none() {
+                    ui.label(RichText::new("NAMEPLATE").size(12.0).strong().color(t.header_secondary));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, t, if open_picker == 3 { "Hide Nameplates" } else { "Change Nameplate" }).clicked() {
+                            open_picker = if open_picker == 3 { 0 } else { 3 };
+                        }
+                        if me.nameplate_url().is_some() && secondary_button(ui, t, "Remove Nameplate").clicked() {
+                            self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "collectibles": { "nameplate": Value::Null } })));
+                        }
+                    });
+                    if open_picker == 3 {
+                        ui.add_space(6.0);
+                        Frame::none().fill(t.bg_secondary).stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(8.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
+                            if nameplates.is_empty() {
+                                ui.label(RichText::new("No owned Nameplates yet.").size(12.5).color(t.text_muted));
+                                ui.add_space(6.0);
+                                if secondary_button(ui, t, "Open Shop").clicked() {
+                                    jump_shop = true;
+                                }
+                            } else {
+                                let active_np = me.collectibles.as_ref().and_then(|c| c.nameplate.as_ref());
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    for np in &nameplates {
+                                        let selected = active_np.is_some_and(|cur| cur.sku_id == Some(np.sku) || (!np.asset.is_empty() && cur.asset == np.asset));
+                                        let (rect, resp) = ui.allocate_exact_size(vec2(330.0, 40.0), Sense::click());
+                                        egui::Image::new(np.preview.as_str()).rounding(6.0).paint_at(ui, rect);
+                                        ui.painter().rect_stroke(rect, 6.0, Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, if selected { t.accent } else { overlay(0.2) }));
+                                        let av = Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(26.0, 26.0));
+                                        paint_avatar(ui, av, Some(me.avatar_or_default(64)), me.display_name());
+                                        ui.painter().text(pos2(av.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, &np.name, crate::style::medium(13.5), Color32::WHITE);
+                                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                            self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "collectibles": { "nameplate": { "sku_id": np.sku.to_string() } } })));
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    ui.add_space(12.0);
+                }
+
+                ui.label(RichText::new("PROFILE BANNER (NITRO)").size(12.0).strong().color(t.header_secondary));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, t, "Change Banner").clicked() {
-                        self.pick_banner();
+                        if let Some(data) = Self::pick_image_data_uri() {
+                            if let Some(gid) = target_guild {
+                                self.api("us:guild-profile", reqwest::Method::PATCH, &format!("/users/@me/guilds/{gid}/profile"), Some(json!({ "banner": data })));
+                            } else {
+                                self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "banner": data })));
+                            }
+                        }
                     }
-                    let has_banner = profile.as_ref().and_then(|p| p.banner_url()).is_some() || me.banner.is_some();
+                    let has_banner = profile.as_ref().and_then(|p| p.banner_url()).is_some() || (target_guild.is_none() && me.banner.is_some());
                     if has_banner && secondary_button(ui, t, "Remove Banner").clicked() {
-                        self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "banner": Value::Null })));
+                        if let Some(gid) = target_guild {
+                            self.api("us:guild-profile", reqwest::Method::PATCH, &format!("/users/@me/guilds/{gid}/profile"), Some(json!({ "banner": Value::Null })));
+                        } else {
+                            self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "banner": Value::Null })));
+                        }
                     }
                 });
                 ui.add_space(12.0);
 
-                ui.label(RichText::new("Profile Theme Colors (Hex #RRGGBB)").size(12.0).color(t.header_secondary));
+                ui.label(RichText::new("PROFILE THEME COLORS (HEX #RRGGBB)").size(12.0).strong().color(t.header_secondary));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(110.0);
+                        ui.set_width(114.0);
                         ui.label(RichText::new("Primary").size(11.0).color(t.text_muted));
                         Frame::none().fill(Color32::from_black_alpha(31)).stroke(Stroke::new(1.0_f32, overlay(0.2))).rounding(6.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
-                            ui.add(TextEdit::singleline(&mut edit[4]).frame(false).desired_width(96.0).char_limit(7).hint_text("#5865f2"));
+                            ui.add(TextEdit::singleline(&mut edit[4]).frame(false).desired_width(98.0).char_limit(7).hint_text("#5865f2"));
                         });
                     });
                     ui.vertical(|ui| {
-                        ui.set_width(110.0);
+                        ui.set_width(114.0);
                         ui.label(RichText::new("Accent").size(11.0).color(t.text_muted));
                         Frame::none().fill(Color32::from_black_alpha(31)).stroke(Stroke::new(1.0_f32, overlay(0.2))).rounding(6.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
-                            ui.add(TextEdit::singleline(&mut edit[5]).frame(false).desired_width(96.0).char_limit(7).hint_text("#eb459e"));
+                            ui.add(TextEdit::singleline(&mut edit[5]).frame(false).desired_width(98.0).char_limit(7).hint_text("#eb459e"));
                         });
                     });
                     ui.vertical(|ui| {
-                        ui.set_width(110.0);
+                        ui.set_width(114.0);
                         ui.label(RichText::new("Banner Color").size(11.0).color(t.text_muted));
                         Frame::none().fill(Color32::from_black_alpha(31)).stroke(Stroke::new(1.0_f32, overlay(0.2))).rounding(6.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
-                            ui.add(TextEdit::singleline(&mut edit[3]).frame(false).desired_width(96.0).char_limit(7).hint_text("#5865f2"));
+                            ui.add(TextEdit::singleline(&mut edit[3]).frame(false).desired_width(98.0).char_limit(7).hint_text("#5865f2"));
                         });
                     });
                 });
@@ -1345,15 +1620,15 @@ impl RustCord {
                         edit[5].clear();
                     }
                 });
-                ui.add_space(6.0);
-                note(ui, t, "Avatar decorations, profile effects, and nameplates are unlocked and equipped via Discord's Shop.");
+                ui.add_space(12.0);
+                field(ui, "ABOUT ME", &mut edit[2], true, 190, "Tell others about yourself");
             });
 
             ui.add_space(24.0);
 
-            // Live Profile Card Preview
+            // Live Profile Card Preview (matches Discord's right-column card + nameplate preview)
             ui.vertical(|ui| {
-                ui.label(RichText::new("Preview").size(12.0).color(t.header_secondary));
+                ui.label(RichText::new("PREVIEW").size(12.0).strong().color(t.header_secondary));
                 ui.add_space(6.0);
                 let live_primary = parse_hex_rgb(&edit[4]);
                 let live_accent = parse_hex_rgb(&edit[5]).or(live_primary);
@@ -1372,21 +1647,29 @@ impl RustCord {
                 let muted_col = if card_dark { Color32::from_rgb(0x94, 0x9b, 0xa4) } else { Color32::from_rgb(0x5c, 0x5f, 0x66) };
 
                 Frame::none().fill(card_bg).stroke(Stroke::new(2.0_f32, border_col)).rounding(10.0).show(ui, |ui| {
-                    ui.set_width(268.0);
-                    let (banner_rect, _) = ui.allocate_exact_size(vec2(268.0, 96.0), Sense::hover());
+                    ui.set_width(280.0);
+                    let (banner_rect, _) = ui.allocate_exact_size(vec2(280.0, 98.0), Sense::hover());
                     if let Some(url) = profile.as_ref().and_then(|p| p.banner_url()) {
                         ui.put(banner_rect, egui::Image::new(url).fit_to_exact_size(banner_rect.size()).rounding(egui::Rounding { nw: 8.0, ne: 8.0, ..Default::default() }));
                     } else {
                         ui.painter().rect_filled(banner_rect, egui::Rounding { nw: 8.0, ne: 8.0, ..Default::default() }, rgb_color(live_banner_rgb));
                     }
+                    if let Some(eid) = active_effect {
+                        if let Some(choice) = effects.iter().find(|e| e.sku == eid || e.item_id == eid) {
+                            egui::Image::new(choice.preview.as_str()).rounding(8.0).maintain_aspect_ratio(true).fit_to_exact_size(vec2(52.0, 52.0)).paint_at(ui, Rect::from_min_size(pos2(banner_rect.right() - 60.0, banner_rect.top() + 8.0), vec2(52.0, 52.0)));
+                        }
+                    }
                     let av_rect = Rect::from_min_size(pos2(banner_rect.left() + 16.0, banner_rect.bottom() - 36.0), vec2(72.0, 72.0));
                     ui.painter().circle_filled(av_rect.center(), 40.0, card_bg);
                     paint_avatar(ui, av_rect, Some(me.avatar_or_default(160)), me.display_name());
+                    if let Some(deco) = super::decoration_uri(&me, true) {
+                        egui::Image::new(deco).paint_at(ui, av_rect.expand(7.0));
+                    }
                     ui.add_space(44.0);
                     Frame::none().inner_margin(Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
-                        ui.set_width(236.0);
+                        ui.set_width(248.0);
                         let name = if edit[0].trim().is_empty() { me.username.clone() } else { edit[0].clone() };
-                        ui.label(RichText::new(name).font(strong(18.0)).color(head_col));
+                        ui.label(RichText::new(&name).font(strong(18.0)).color(head_col));
                         let sub = if edit[1].trim().is_empty() {
                             me.username.clone()
                         } else {
@@ -1402,8 +1685,32 @@ impl RustCord {
                     });
                     ui.add_space(6.0);
                 });
+
+                // Nameplate live row preview
+                ui.add_space(14.0);
+                ui.label(RichText::new("NAMEPLATE PREVIEW").size(11.0).strong().color(t.header_secondary));
+                ui.add_space(6.0);
+                let (np_rect, _) = ui.allocate_exact_size(vec2(280.0, 44.0), Sense::hover());
+                ui.painter().rect(np_rect, 8.0, t.bg_secondary_alt, Stroke::new(1.0_f32, t.border_subtle));
+                if let Some(np_url) = me.nameplate_url() {
+                    egui::Image::new(np_url).rounding(8.0).paint_at(ui, np_rect);
+                }
+                let np_av = Rect::from_center_size(pos2(np_rect.left() + 26.0, np_rect.center().y), vec2(28.0, 28.0));
+                paint_avatar(ui, np_av, Some(me.avatar_or_default(64)), me.display_name());
+                if let Some(deco) = super::decoration_uri(&me, true) {
+                    egui::Image::new(deco).paint_at(ui, np_av.expand(3.0));
+                }
+                let disp = if edit[0].trim().is_empty() { me.username.clone() } else { edit[0].clone() };
+                ui.painter().text(pos2(np_av.right() + 10.0, np_rect.center().y), Align2::LEFT_CENTER, &disp, crate::style::medium(14.0), Color32::WHITE);
             });
         });
+
+        ui.data_mut(|d| d.insert_temp(picker_id, open_picker));
+        if jump_shop {
+            self.settings_open = false;
+            self.open_store_page(crate::features::StorePage::Shop);
+            return;
+        }
 
         if edit != original {
             ui.add_space(16.0);
@@ -1413,48 +1720,86 @@ impl RustCord {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let save = ui.add(Button::new(RichText::new("Save Changes").size(14.0).color(Color32::WHITE)).fill(Color32::from_rgb(0x24, 0x80, 0x46)).rounding(8.0).min_size(vec2(0.0, 32.0)));
                         if save.clicked() {
-                            if edit[0] != original[0] || edit[3] != original[3] {
-                                let mut body = serde_json::Map::new();
+                            if let Some(gid) = target_guild {
                                 if edit[0] != original[0] {
-                                    let name = edit[0].trim();
-                                    body.insert("global_name".into(), if name.is_empty() { Value::Null } else { Value::String(name.to_string()) });
+                                    let nick = edit[0].trim();
+                                    let val = if nick.is_empty() { Value::Null } else { Value::String(nick.to_string()) };
+                                    self.api("us:guild-nick", reqwest::Method::PATCH, &format!("/guilds/{gid}/members/@me"), Some(json!({ "nick": val })));
                                 }
-                                if edit[3] != original[3] {
-                                    if edit[3].trim().is_empty() {
-                                        body.insert("accent_color".into(), Value::Null);
-                                    } else if let Some(rgb) = parse_hex_rgb(&edit[3]) {
-                                        body.insert("accent_color".into(), json!(rgb));
-                                    } else {
-                                        self.toast("Banner Color must be a 6-digit hex like #5865f2.", true);
+                                if edit[1] != original[1] || edit[2] != original[2] || edit[3] != original[3] || edit[4] != original[4] || edit[5] != original[5] {
+                                    let mut body = serde_json::Map::new();
+                                    if edit[1] != original[1] {
+                                        body.insert("pronouns".into(), json!(edit[1]));
+                                    }
+                                    if edit[2] != original[2] {
+                                        body.insert("bio".into(), json!(edit[2]));
+                                    }
+                                    if edit[3] != original[3] {
+                                        if edit[3].trim().is_empty() {
+                                            body.insert("accent_color".into(), Value::Null);
+                                        } else if let Some(rgb) = parse_hex_rgb(&edit[3]) {
+                                            body.insert("accent_color".into(), json!(rgb));
+                                        } else {
+                                            self.toast("Banner Color must be a 6-digit hex like #5865f2.", true);
+                                        }
+                                    }
+                                    if edit[4] != original[4] || edit[5] != original[5] {
+                                        if edit[4].trim().is_empty() && edit[5].trim().is_empty() {
+                                            body.insert("theme_colors".into(), Value::Null);
+                                        } else if let (Some(p), Some(a)) = (parse_hex_rgb(&edit[4]), parse_hex_rgb(&edit[5]).or_else(|| parse_hex_rgb(&edit[4]))) {
+                                            body.insert("theme_colors".into(), json!([p, a]));
+                                        } else {
+                                            self.toast("Theme colors must be 6-digit hex codes like #5865f2.", true);
+                                        }
+                                    }
+                                    if !body.is_empty() {
+                                        self.api("us:guild-profile", reqwest::Method::PATCH, &format!("/users/@me/guilds/{gid}/profile"), Some(Value::Object(body)));
                                     }
                                 }
-                                if !body.is_empty() {
-                                    self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(Value::Object(body)));
-                                }
-                            }
-                            if edit[1] != original[1] || edit[2] != original[2] || edit[4] != original[4] || edit[5] != original[5] {
-                                let mut body = serde_json::Map::new();
-                                if edit[1] != original[1] {
-                                    body.insert("pronouns".into(), json!(edit[1]));
-                                }
-                                if edit[2] != original[2] {
-                                    body.insert("bio".into(), json!(edit[2]));
-                                }
-                                if edit[4] != original[4] || edit[5] != original[5] {
-                                    if edit[4].trim().is_empty() && edit[5].trim().is_empty() {
-                                        body.insert("theme_colors".into(), Value::Null);
-                                    } else if let (Some(p), Some(a)) = (parse_hex_rgb(&edit[4]), parse_hex_rgb(&edit[5]).or_else(|| parse_hex_rgb(&edit[4]))) {
-                                        body.insert("theme_colors".into(), json!([p, a]));
-                                    } else {
-                                        self.toast("Theme colors must be 6-digit hex codes like #5865f2.", true);
+                            } else {
+                                if edit[0] != original[0] || edit[3] != original[3] {
+                                    let mut body = serde_json::Map::new();
+                                    if edit[0] != original[0] {
+                                        let name = edit[0].trim();
+                                        body.insert("global_name".into(), if name.is_empty() { Value::Null } else { Value::String(name.to_string()) });
+                                    }
+                                    if edit[3] != original[3] {
+                                        if edit[3].trim().is_empty() {
+                                            body.insert("accent_color".into(), Value::Null);
+                                        } else if let Some(rgb) = parse_hex_rgb(&edit[3]) {
+                                            body.insert("accent_color".into(), json!(rgb));
+                                        } else {
+                                            self.toast("Banner Color must be a 6-digit hex like #5865f2.", true);
+                                        }
+                                    }
+                                    if !body.is_empty() {
+                                        self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(Value::Object(body)));
                                     }
                                 }
-                                if !body.is_empty() {
-                                    self.api("us:profile-patch", reqwest::Method::PATCH, "/users/@me/profile", Some(Value::Object(body)));
+                                if edit[1] != original[1] || edit[2] != original[2] || edit[4] != original[4] || edit[5] != original[5] {
+                                    let mut body = serde_json::Map::new();
+                                    if edit[1] != original[1] {
+                                        body.insert("pronouns".into(), json!(edit[1]));
+                                    }
+                                    if edit[2] != original[2] {
+                                        body.insert("bio".into(), json!(edit[2]));
+                                    }
+                                    if edit[4] != original[4] || edit[5] != original[5] {
+                                        if edit[4].trim().is_empty() && edit[5].trim().is_empty() {
+                                            body.insert("theme_colors".into(), Value::Null);
+                                        } else if let (Some(p), Some(a)) = (parse_hex_rgb(&edit[4]), parse_hex_rgb(&edit[5]).or_else(|| parse_hex_rgb(&edit[4]))) {
+                                            body.insert("theme_colors".into(), json!([p, a]));
+                                        } else {
+                                            self.toast("Theme colors must be 6-digit hex codes like #5865f2.", true);
+                                        }
+                                    }
+                                    if !body.is_empty() {
+                                        self.api("us:profile-patch", reqwest::Method::PATCH, "/users/@me/profile", Some(Value::Object(body)));
+                                    }
                                 }
                             }
-                            self.profiles.remove(&(me.id, None));
-                            self.profile_requested.remove(&(me.id, None));
+                            self.profiles.remove(&(me.id, target_guild));
+                            self.profile_requested.remove(&(me.id, target_guild));
                         }
                         if ui.add(egui::Label::new(RichText::new("Reset").size(14.0).color(t.header_primary)).selectable(false).sense(Sense::click())).clicked() {
                             edit = original.clone();
@@ -1463,16 +1808,24 @@ impl RustCord {
                 });
             });
         }
-        for tag in ["us:me-patch", "us:profile-patch", "us:avatar"] {
+        for tag in ["us:me-patch", "us:profile-patch", "us:avatar", "us:guild-profile", "us:guild-nick"] {
             match self.api_take(tag) {
                 Some(Ok(v)) => {
-                    if let Ok(u) = serde_json::from_value::<discord::model::User>(v.clone()) {
-                        if !u.username.is_empty() {
-                            self.store.me = Some(u);
+                    if matches!(tag, "us:me-patch" | "us:avatar") {
+                        if let Ok(u) = serde_json::from_value::<discord::model::User>(v.clone()) {
+                            if !u.username.is_empty() {
+                                self.store.me = Some(u);
+                            }
+                        }
+                    } else if tag == "us:guild-nick" {
+                        if let Some(gid) = target_guild {
+                            let nick = v["nick"].as_str().map(String::from);
+                            self.store.members.entry((gid, me.id)).or_default().nick = nick;
                         }
                     }
-                    self.profiles.remove(&(me.id, None));
-                    self.profile_requested.remove(&(me.id, None));
+                    self.profiles.remove(&(me.id, target_guild));
+                    self.profile_requested.remove(&(me.id, target_guild));
+                    self.want_profile(me.id, target_guild);
                     self.toast("Profile saved.", false);
                     ui.data_mut(|d| d.remove::<[String; 6]>(id));
                     return;
@@ -1723,20 +2076,6 @@ impl RustCord {
         };
         use base64::Engine;
         Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
-    }
-
-    /// Pick a picture and make it your avatar.
-    fn pick_avatar(&mut self) {
-        if let Some(data) = Self::pick_image_data_uri() {
-            self.api("us:avatar", reqwest::Method::PATCH, "/users/@me", Some(json!({ "avatar": data })));
-        }
-    }
-
-    /// Pick a picture and make it your Nitro profile banner.
-    fn pick_banner(&mut self) {
-        if let Some(data) = Self::pick_image_data_uri() {
-            self.api("us:me-patch", reqwest::Method::PATCH, "/users/@me", Some(json!({ "banner": data })));
-        }
     }
 
     /// One of the two data consents (`usage_statistics`, `personalization`).
@@ -3654,7 +3993,48 @@ impl RustCord {
         note(ui, t, "Control how loud sounds are for you personally.");
         web(ui, t, "Entrance Sounds", "Choose a Soundboard sound to automatically play whenever you join a voice channel.");
 
-        section(ui, t, 5, "Advanced");
+        section(ui, t, 5, "Game & Voice Overlay");
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Enable Voice Overlay",
+            "Shows a translucent always-on-top corner list of who is in voice and speaking while you play games.",
+            self.voice_ui.prefs.overlay_enabled,
+        ) {
+            self.voice_ui.prefs.overlay_enabled = v;
+            self.voice_ui.changed();
+        }
+        if self.voice_ui.prefs.overlay_enabled {
+            if let Some(v) = toggle_row(
+                ui,
+                t,
+                "Always Show Overlay",
+                "Keep the overlay visible even while reddogs itself is focused (off = shows when playing a game or unfocused).",
+                self.voice_ui.prefs.overlay_always,
+            ) {
+                self.voice_ui.prefs.overlay_always = v;
+                self.voice_ui.changed();
+            }
+            ui.horizontal(|ui| {
+                ui.set_height(40.0);
+                ui.label(RichText::new("Overlay Position").font(crate::style::medium(16.0)).color(t.header_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let labels = ["Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"];
+                    let cur = usize::from(self.voice_ui.prefs.overlay_corner).min(labels.len() - 1);
+                    ComboBox::from_id_salt("overlay_corner_pick").selected_text(labels[cur]).width(140.0).show_ui(ui, |ui| {
+                        for (i, label) in labels.iter().enumerate() {
+                            if ui.selectable_label(cur == i, *label).clicked() {
+                                self.voice_ui.prefs.overlay_corner = i as u8;
+                                self.voice_ui.changed();
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+
+        section(ui, t, 6, "Advanced");
         note(ui, t, "Voice and video calls are end-to-end encrypted (DAVE).");
         if let Some(v) = toggle_row(
             ui,

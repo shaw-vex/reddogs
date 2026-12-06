@@ -315,6 +315,17 @@ impl RustCord {
 
     /// The participant grid. Returns true if "Invite to Voice" was clicked.
     fn call_tiles(&mut self, ui: &mut Ui, t: &Theme, area: Rect, channel: Id, gid: Option<Id>, can_invite: bool) -> bool {
+        if let Some(gid) = gid {
+            let unknown = self.store.unknown_voice_members(gid);
+            if !unknown.is_empty() {
+                for chunk in unknown.chunks(100) {
+                    for u in chunk {
+                        self.store.members_requested.insert((gid, *u));
+                    }
+                    self.backend.send(crate::backend::Command::RequestMembers { guild: gid, users: chunk.to_vec() });
+                }
+            }
+        }
         let mut tiles = self.call_tile_data(channel, gid);
         let ctx = ui.ctx().clone();
         // Your tile shows your stream, else your camera.
@@ -766,10 +777,11 @@ fn paint_tile_body(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Res
         }
     }
     // Name pill, bottom-left.
+    let is_bot = tile.user.as_ref().is_some_and(|u| u.bot);
     let font = FontId::proportional(13.0);
     let mark = if tile.deafened { Some(crate::style::icon::DEAFENED) } else if tile.muted { Some(MIC_OFF) } else { None };
     let name_w = p.layout_no_wrap(tile.name.clone(), font.clone(), Color32::WHITE).size().x;
-    let pill_w = (name_w + 20.0 + if mark.is_some() { 20.0 } else { 0.0 }).min(rect.width() - 20.0);
+    let pill_w = (name_w + 20.0 + if mark.is_some() { 20.0 } else { 0.0 } + if is_bot { 38.0 } else { 0.0 }).min(rect.width() - 20.0);
     let pill = Rect::from_min_size(pos2(rect.left() + 10.0, rect.bottom() - 34.0), vec2(pill_w, 24.0));
     p.rect_filled(pill, 8.0, Color32::from_black_alpha(150));
     let mut x = pill.left() + 10.0;
@@ -779,7 +791,14 @@ fn paint_tile_body(ui: &mut Ui, t: &Theme, rect: Rect, tile: &Tile) -> egui::Res
         x += 20.0;
     }
     let clip = ui.painter_at(pill.shrink2(vec2(6.0, 0.0)));
-    paint_text_emoji(ui, &clip, pos2(x, pill.center().y), &tile.name, font, Color32::WHITE);
+    let drawn = paint_text_emoji(ui, &clip, pos2(x, pill.center().y), &tile.name, font, Color32::WHITE);
+    if is_bot {
+        let app_rect = Rect::from_min_size(pos2(drawn.right() + 6.0, pill.center().y - 7.5), vec2(28.0, 15.0));
+        if app_rect.right() <= pill.right() - 4.0 {
+            clip.rect_filled(app_rect, 4.0, Color32::from_rgb(0x58, 0x65, 0xf2));
+            clip.text(app_rect.center(), Align2::CENTER_CENTER, "APP", FontId::new(9.5, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
+        }
+    }
     resp.on_hover_text(&tile.name)
 }
 

@@ -65,6 +65,8 @@ pub enum Command {
     /// Ask for a server's events as they happen without opening it (the
     /// server of the call you're in): see `guild_subscription`.
     SubscribeGuild(Id),
+    /// Leave-voice cleanup for the call's server subscription.
+    UnsubscribeVoiceGuild,
     FetchPins(Id),
     /// The server card behind a server tag.
     FetchGuildProfile(Id),
@@ -107,6 +109,9 @@ pub enum Command {
     /// Accept a quest (with its sealed traffic metadata), then refresh.
     EnrollQuest { quest: Id, sealed: Option<String> },
     FetchShop,
+    FetchCollectibles,
+    /// Redeem a shop collectible using Discord Orbs inside the app.
+    RedeemOrbs { sku_id: Id, name: String, cost: u64 },
     /// Nitro subscriptions (for Nitro Home).
     FetchNitro,
     /// Ask the gateway to put us in (or take us out of: `channel` None) a
@@ -241,6 +246,10 @@ pub enum Event {
     /// Quests and the Orbs balance (None if that call failed).
     Quests(Result<(discord::commerce::QuestList, Option<u64>), String>),
     Shop(Result<discord::commerce::Shop, String>),
+    ShopOrbs(Result<discord::commerce::Shop, String>),
+    OrbBalance(u64),
+    Collectibles(Result<Vec<discord::commerce::OwnedCollectible>, String>),
+    OrbRedeemed { name: String, result: Result<Option<u64>, String> },
     Nitro(Result<Vec<discord::commerce::Subscription>, String>),
     /// Translated text for a message (from the Translator plugin).
     Translated { msg: Id, result: Result<String, String> },
@@ -303,27 +312,39 @@ mod presence_cache {
 /// closed with 4002 (and again after every reconnect).
 pub const MAX_MEMBER_WINDOWS: usize = 3;
 
-/// Op 37: lazy guild subscription (member list + typing) for one channel.
+/// Op 37: lazy guild subscription (member list + typing) for one channel,
+/// optionally merged with an active voice call's guild so neither overwrites the other.
+pub fn guild_subscriptions_payload(viewed: Option<(Id, Option<(Id, usize)>)>, voice_guild: Option<Id>) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    if let Some((guild, ch)) = viewed {
+        let mut entry = serde_json::json!({ "typing": true, "threads": true, "activities": true });
+        if let Some((channel, windows)) = ch {
+            let ranges: Vec<[usize; 2]> = (0..windows.clamp(1, MAX_MEMBER_WINDOWS)).map(|i| [i * 100, i * 100 + 99]).collect();
+            entry["member_updates"] = serde_json::json!(false);
+            entry["members"] = serde_json::json!([]);
+            entry["channels"] = serde_json::json!({ channel.to_string(): ranges });
+            entry["thread_member_lists"] = serde_json::json!([]);
+        }
+        map.insert(guild.to_string(), entry);
+    }
+    if let Some(vg) = voice_guild {
+        map.entry(vg.to_string()).or_insert_with(|| serde_json::json!({ "typing": true, "threads": true, "activities": true }));
+    }
+    serde_json::json!({ "op": 37, "d": { "subscriptions": map } })
+}
+
+#[allow(dead_code)]
 pub fn member_subscription(guild: Id, channel: Id, windows: usize) -> serde_json::Value {
-    let ranges: Vec<[usize; 2]> = (0..windows.clamp(1, MAX_MEMBER_WINDOWS)).map(|i| [i * 100, i * 100 + 99]).collect();
-    serde_json::json!({
-        "op": 37,
-        "d": { "subscriptions": { guild.to_string(): {
-            "typing": true, "threads": true, "activities": true, "member_updates": false,
-            "members": [], "channels": { channel.to_string(): ranges }, "thread_member_lists": [],
-        } } }
-    })
+    guild_subscriptions_payload(Some((guild, Some((channel, windows)))), None)
 }
 
 /// Op 37 for a server as a whole: its typing, activities and threads, and
 /// with them its events one by one. A server that isn't subscribed to is only
 /// summarised now and then (PASSIVE_UPDATE_V2), too slowly for the list of
 /// people in a call. Discord's client keeps the call's server subscribed too.
+#[allow(dead_code)]
 pub fn guild_subscription(guild: Id) -> serde_json::Value {
-    serde_json::json!({
-        "op": 37,
-        "d": { "subscriptions": { guild.to_string(): { "typing": true, "threads": true, "activities": true } } }
-    })
+    guild_subscriptions_payload(None, Some(guild))
 }
 
 /// Sends events to the app. Events of a session carry its number
@@ -750,7 +771,9 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             }
         })
     };
-    // Per-person volumes (and local mutes as 0), applied to every call.
+    // Active op-37 subscriptions: the guild/channel you're viewing plus the guild of any active call.
+    let mut viewed_sub: Option<(Id, Option<(Id, usize)>)> = None;
+    let mut voice_sub: Option<Id> = None;
     let mut user_volumes: std::collections::HashMap<u64, f32> = std::collections::HashMap::new();
     // The voice channel's bitrate, applied to every call (64 kbit/s until the app says).
     let mut voice_bitrate: Option<u32> = None;
@@ -906,13 +929,27 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 });
             }
             Command::SubscribeMembers { guild, channel, windows } => {
+                viewed_sub = Some((guild, Some((channel, windows))));
                 if let Some(g) = &gateway {
-                    let _ = g.send(GatewayCommand::Send(member_subscription(guild, channel, windows)));
+                    let _ = g.send(GatewayCommand::Send(guild_subscriptions_payload(viewed_sub, voice_sub)));
                 }
             }
             Command::SubscribeGuild(guild) => {
+                if voice_where.is_some_and(|(vg, ..)| vg == Some(guild)) {
+                    voice_sub = Some(guild);
+                } else {
+                    viewed_sub = Some((guild, None));
+                }
                 if let Some(g) = &gateway {
-                    let _ = g.send(GatewayCommand::Send(guild_subscription(guild)));
+                    let _ = g.send(GatewayCommand::Send(guild_subscriptions_payload(viewed_sub, voice_sub)));
+                }
+            }
+            Command::UnsubscribeVoiceGuild => {
+                voice_sub = None;
+                if let Some(g) = &gateway {
+                    if viewed_sub.is_some() {
+                        let _ = g.send(GatewayCommand::Send(guild_subscriptions_payload(viewed_sub, None)));
+                    }
                 }
             }
             Command::MemberRole { guild, user, role, add } => {
@@ -1070,11 +1107,45 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::FetchShop => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    em.emit(Event::Shop(http.collectibles_shop().await.map_err(|e| format!("{e:#}"))));
+                    let (home, orbs_shop, owned, balance) = tokio::join!(
+                        http.collectibles_shop(),
+                        http.collectibles_shop_orbs(),
+                        http.collectibles_purchases(),
+                        http.orb_balance(),
+                    );
+                    em.emit(Event::Shop(home.map_err(|e| format!("{e:#}"))));
+                    em.emit(Event::ShopOrbs(orbs_shop.map_err(|e| format!("{e:#}"))));
+                    em.emit(Event::Collectibles(owned.map_err(|e| format!("{e:#}"))));
+                    if let Ok(b) = balance {
+                        em.emit(Event::OrbBalance(b));
+                    }
+                });
+            }
+            Command::FetchCollectibles => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    em.emit(Event::Collectibles(http.collectibles_purchases().await.map_err(|e| format!("{e:#}"))));
+                });
+            }
+            Command::RedeemOrbs { sku_id, name, cost } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = match http.redeem_orbs(sku_id, cost).await {
+                        Ok(_) => {
+                            let (balance, owned) = tokio::join!(http.orb_balance(), http.collectibles_purchases());
+                            if let Ok(list) = owned {
+                                em.emit(Event::Collectibles(Ok(list)));
+                            }
+                            Ok(balance.ok())
+                        }
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                    em.emit(Event::OrbRedeemed { name, result });
                 });
             }
             Command::VoiceState { guild, channel, mute, deaf, wire } => {
                 voice_where = channel.map(|c| (guild, c, mute, deaf));
+                voice_sub = if channel.is_some() { guild } else { None };
                 // (Joining, leaving and rejoining all start without the camera: the
                 // call that was sending it is over.)
                 if std::mem::take(&mut video_on) {

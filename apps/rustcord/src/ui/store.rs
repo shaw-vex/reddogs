@@ -120,6 +120,11 @@ enum StoreAction {
     Enroll(discord::Id, Option<String>),
     Page(StorePage),
     ClaimedTab(bool),
+    ShopOrbsTab(bool),
+    ConfirmOrb { sku_id: discord::Id, name: String, cost: u64, preview: Option<String> },
+    BuyOrb { sku_id: discord::Id, name: String, cost: u64 },
+    CancelOrb,
+    OpenProfiles,
     Retry(StorePage),
     /// Play a video quest in RustCord.
     Watch(discord::Id),
@@ -133,9 +138,29 @@ impl RustCord {
             Some(StoreAction::Watch(id)) => self.watch_quest(id),
             Some(StoreAction::Page(p)) => self.open_store_page(p),
             Some(StoreAction::ClaimedTab(on)) => self.quests_claimed_tab = on,
+            Some(StoreAction::ShopOrbsTab(on)) => self.shop_orbs_tab = on,
+            Some(StoreAction::ConfirmOrb { sku_id, name, cost, preview }) => {
+                self.shop_confirm_orb = Some((sku_id, name, cost, preview));
+            }
+            Some(StoreAction::BuyOrb { sku_id, name, cost }) => {
+                self.orb_buying = Some(sku_id);
+                self.backend.send(Command::RedeemOrbs { sku_id, name, cost });
+            }
+            Some(StoreAction::CancelOrb) => {
+                if self.orb_buying.is_none() {
+                    self.shop_confirm_orb = None;
+                }
+            }
+            Some(StoreAction::OpenProfiles) => {
+                self.settings_open = true;
+                self.settings_tab = crate::app::SettingsTab::Profiles;
+            }
             Some(StoreAction::Retry(p)) => {
                 match p {
-                    StorePage::Shop => self.shop = None,
+                    StorePage::Shop => {
+                        self.shop = None;
+                        self.shop_orbs = None;
+                    }
                     StorePage::Nitro => self.nitro = None,
                     StorePage::Quests => self.quests = None,
                 }
@@ -394,19 +419,52 @@ impl RustCord {
     pub fn shop_ui(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
         let mut action = None;
-        page_header(ui, &t, "shop_header", icon::SHOP, "Shop", |ui| orbs_chip(ui, &t, self.orbs));
+        let orbs_tab = self.shop_orbs_tab;
+        page_header(ui, &t, "shop_header", icon::SHOP, "Shop", |ui| {
+            ui.add_space(12.0);
+            for (label, on) in [("Featured", false), ("Orbs Exclusives", true)] {
+                let selected = orbs_tab == on;
+                let b = egui::Button::new(RichText::new(label).size(13.5).color(if selected { t.header_primary } else { t.text_muted }))
+                    .fill(if selected { overlay(0.16) } else { Color32::TRANSPARENT })
+                    .rounding(8.0)
+                    .min_size(vec2(0.0, 28.0));
+                if ui.add(b).clicked() {
+                    action = Some(StoreAction::ShopOrbsTab(on));
+                }
+            }
+            orbs_chip(ui, &t, self.orbs);
+        });
         let me = self.store.me.clone().unwrap_or_default();
         let nitro = self.has_nitro();
+        let orbs_balance = self.orbs;
+        let mut owned = std::collections::HashSet::new();
+        if let Some(Ok(list)) = &self.collectibles {
+            for c in list {
+                owned.insert(c.sku_id);
+                for it in &c.items {
+                    owned.insert(it.sku_id);
+                }
+            }
+        }
         CentralPanel::default().frame(Frame::none().fill(t.bg_primary).inner_margin(Margin::symmetric(24.0, 0.0))).show_inside(ui, |ui| {
-            if loading_or_error(ui, &t, &self.shop, "the Shop") {
-                if matches!(self.shop, Some(Err(_))) && ui.button("Try again").clicked() {
+            let active = if orbs_tab { &self.shop_orbs } else { &self.shop };
+            if loading_or_error(ui, &t, active, if orbs_tab { "the Orbs Shop" } else { "the Shop" }) {
+                if matches!(active, Some(Err(_))) && ui.button("Try again").clicked() {
                     action = Some(StoreAction::Retry(StorePage::Shop));
                 }
                 return;
             }
-            let Some(Ok(shop)) = &self.shop else { return };
+            let Some(Ok(shop)) = active else { return };
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space(20.0);
+                if shop.categories.is_empty() && orbs_tab {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("No Orbs exclusives found right now.").font(strong(16.0)).color(t.header_primary));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Check Featured or complete Quests to earn more Orbs!").size(13.0).color(t.text_muted));
+                    });
+                }
                 for (ci, cat) in shop.categories.iter().enumerate() {
                     // Hero banner with the collection's logo.
                     let w = ui.available_width();
@@ -440,7 +498,7 @@ impl RustCord {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for p in row {
-                                if let Some(a) = product_card(ui, &t, p, card_w, &me, nitro) {
+                                if let Some(a) = product_card(ui, &t, p, card_w, &me, nitro, orbs_balance, &owned) {
                                     action = Some(a);
                                 }
                             }
@@ -464,6 +522,56 @@ impl RustCord {
                 ui.add_space(24.0);
             });
         });
+        if let Some((sku_id, name, cost, preview)) = self.shop_confirm_orb.clone() {
+            let busy = self.orb_buying == Some(sku_id);
+            let ctx = ui.ctx().clone();
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("orb_buy_bg")).order(egui::Order::Foreground).fixed_pos(screen.min).show(&ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(170));
+                if resp.clicked() && !busy {
+                    action = Some(StoreAction::CancelOrb);
+                }
+            });
+            egui::Area::new(egui::Id::new("orb_buy_dialog")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
+                ui.ctx().move_to_top(ui.layer_id());
+                Frame::none().fill(t.bg_secondary).rounding(12.0).stroke(Stroke::new(1.0_f32, t.border_subtle)).inner_margin(Margin::same(20.0)).show(ui, |ui| {
+                    ui.set_width(340.0);
+                    ui.label(RichText::new("Buy with Discord Orbs").font(strong(18.0)).color(t.header_primary));
+                    ui.add_space(10.0);
+                    if let Some(url) = &preview {
+                        let (stage, _) = ui.allocate_exact_size(vec2(340.0, 120.0), Sense::hover());
+                        ui.painter().rect_filled(stage, 8.0, t.bg_tertiary);
+                        egui::Image::new(url.as_str()).maintain_aspect_ratio(true).fit_to_exact_size(vec2(100.0, 100.0)).paint_at(ui, Rect::from_center_size(stage.center(), vec2(100.0, 100.0)));
+                        ui.add_space(10.0);
+                    }
+                    ui.label(RichText::new(&name).font(strong(15.0)).color(t.header_primary));
+                    ui.add_space(6.0);
+                    let bal = orbs_balance.unwrap_or(0);
+                    let after = bal.saturating_sub(cost);
+                    ui.horizontal(|ui| {
+                        let (gem, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        paint_orb(ui, gem.center(), 8.0);
+                        ui.label(RichText::new(format!("Cost: {cost} Orbs")).size(14.0).color(t.header_primary));
+                    });
+                    ui.label(RichText::new(format!("Balance after purchase: {after} Orbs")).size(12.5).color(t.text_muted));
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let cancel = egui::Button::new(RichText::new("Cancel").size(14.0).color(t.header_primary)).fill(overlay(0.14)).rounding(8.0).min_size(vec2(90.0, 34.0));
+                        if ui.add_enabled(!busy, cancel).clicked() {
+                            action = Some(StoreAction::CancelOrb);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if busy { "Purchasing…" } else { "Confirm Purchase" };
+                            let confirm = egui::Button::new(RichText::new(label).font(strong(14.0)).color(Color32::WHITE)).fill(BRAND).rounding(8.0).min_size(vec2(140.0, 34.0));
+                            if ui.add_enabled(!busy, confirm).clicked() {
+                                action = Some(StoreAction::BuyOrb { sku_id, name: name.clone(), cost });
+                            }
+                        });
+                    });
+                });
+            });
+        }
         self.apply_store_action(action);
     }
 
@@ -809,9 +917,21 @@ fn quest_text(q: &Quest, reward: &str) -> String {
     }
 }
 
-/// One Shop product: a preview on your own avatar / name, then price.
-fn product_card(ui: &mut Ui, t: &Theme, p: &ShopProduct, w: f32, me: &discord::model::User, nitro: bool) -> Option<StoreAction> {
-    let h = w + 92.0;
+/// One Shop product: a preview on your own avatar / name, price, and in-app Orbs purchase.
+fn product_card(
+    ui: &mut Ui,
+    t: &Theme,
+    p: &ShopProduct,
+    w: f32,
+    me: &discord::model::User,
+    nitro: bool,
+    orbs_balance: Option<u64>,
+    owned: &std::collections::HashSet<discord::Id>,
+) -> Option<StoreAction> {
+    let orb = p.orb_price();
+    let is_owned = p.sku_matches(owned);
+    let has_cta = is_owned || orb.is_some();
+    let h = w + if has_cta { 126.0 } else { 92.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if !ui.is_rect_visible(rect) {
         return None;
@@ -855,25 +975,52 @@ fn product_card(ui: &mut Ui, t: &Theme, p: &ShopProduct, w: f32, me: &discord::m
         _ => "Collectible",
     };
     clip.text(pos2(x, stage.bottom() + 38.0), Align2::LEFT_CENTER, label, FontId::proportional(12.0), t.text_muted);
-    // Price: with Nitro you pay the member price; show both.
+    // Price: show Orbs when redeemable with Orbs, otherwise fiat regular / Nitro price.
     let price_y = stage.bottom() + 62.0;
-    match (p.regular_price(), p.nitro_price()) {
-        (Some(reg), Some(member)) if nitro => {
-            let r = clip.text(pos2(x, price_y), Align2::LEFT_CENTER, member.display(), strong(14.0), t.header_primary);
-            let old = clip.text(pos2(r.right() + 8.0, price_y), Align2::LEFT_CENTER, reg.display(), FontId::proportional(12.0), t.text_muted);
-            clip.hline(old.x_range(), price_y, Stroke::new(1.0_f32, t.text_muted));
-        }
-        (Some(reg), member) => {
-            let r = clip.text(pos2(x, price_y), Align2::LEFT_CENTER, reg.display(), strong(14.0), t.header_primary);
-            if let Some(m) = member {
-                clip.text(pos2(r.right() + 8.0, price_y), Align2::LEFT_CENTER, format!("{} with Nitro", m.display()), FontId::proportional(12.0), NITRO_PINK);
+    if let Some(om) = orb {
+        paint_orb(ui, pos2(x + 7.0, price_y), 7.0);
+        clip.text(pos2(x + 19.0, price_y), Align2::LEFT_CENTER, om.display(), strong(14.0), t.header_primary);
+    } else {
+        match (p.regular_price(), p.nitro_price()) {
+            (Some(reg), Some(member)) if nitro => {
+                let r = clip.text(pos2(x, price_y), Align2::LEFT_CENTER, member.display(), strong(14.0), t.header_primary);
+                let old = clip.text(pos2(r.right() + 8.0, price_y), Align2::LEFT_CENTER, reg.display(), FontId::proportional(12.0), t.text_muted);
+                clip.hline(old.x_range(), price_y, Stroke::new(1.0_f32, t.text_muted));
             }
+            (Some(reg), member) => {
+                let r = clip.text(pos2(x, price_y), Align2::LEFT_CENTER, reg.display(), strong(14.0), t.header_primary);
+                if let Some(m) = member {
+                    clip.text(pos2(r.right() + 8.0, price_y), Align2::LEFT_CENTER, format!("{} with Nitro", m.display()), FontId::proportional(12.0), NITRO_PINK);
+                }
+            }
+            _ => {}
         }
-        _ => {}
+    }
+    let mut out_action = None;
+    if is_owned {
+        let btn = Rect::from_min_max(pos2(rect.left() + 10.0, rect.bottom() - 40.0), pos2(rect.right() - 10.0, rect.bottom() - 10.0));
+        if button_at(ui, btn, egui::Id::new(("shop_owned", p.sku_id.0)), "Owned - Equip in Profiles", Color32::from_rgb(0x24, 0x80, 0x46), Color32::from_rgb(0x1a, 0x63, 0x34), Color32::WHITE).clicked() {
+            out_action = Some(StoreAction::OpenProfiles);
+        }
+    } else if let Some(om) = orb {
+        let btn = Rect::from_min_max(pos2(rect.left() + 10.0, rect.bottom() - 40.0), pos2(rect.right() - 10.0, rect.bottom() - 10.0));
+        let affordable = orbs_balance.unwrap_or(0) >= om.amount;
+        if affordable {
+            if button_at(ui, btn, egui::Id::new(("shop_buy_orb", p.sku_id.0)), "Buy with Orbs", BRAND, BRAND_HOVER, Color32::WHITE).clicked() {
+                out_action = Some(StoreAction::ConfirmOrb { sku_id: p.sku_id, name: p.name.clone(), cost: om.amount, preview: p.preview().map(|(_, u)| u) });
+            }
+        } else {
+            let need = om.amount.saturating_sub(orbs_balance.unwrap_or(0));
+            button_at(ui, btn, egui::Id::new(("shop_need_orb", p.sku_id.0)), &format!("Need {need} more Orbs"), overlay(0.1), overlay(0.14), t.text_muted);
+        }
+    }
+    if out_action.is_some() {
+        return out_action;
     }
     let tip = p.summary.trim();
     let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-        .then(|| StoreAction::Open(format!("https://discord.com/shop#itemSkuId={}", p.sku_id)))
+    if orb.is_none() && !is_owned && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        return Some(StoreAction::Open(format!("https://discord.com/shop#itemSkuId={}", p.sku_id)));
+    }
+    None
 }

@@ -254,20 +254,45 @@ pub struct ShopProduct {
     #[serde(rename = "type")]
     pub kind: u32,
     pub items: Vec<ShopItem>,
-    /// "0" regular price, "4" with Nitro.
+    pub variants: Vec<ShopProduct>,
+    /// "0" regular price, "4" with Nitro, "5" (or "virtual_currency") Orbs price.
     pub prices: HashMap<String, ShopPrice>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
+pub struct ShopEffectImg {
+    pub src: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct ShopItem {
+    pub id: Option<Id>,
     #[serde(rename = "type")]
     pub kind: u8,
     pub sku_id: Id,
     pub asset: Option<String>,
     pub label: Option<String>,
+    pub palette: Option<String>,
     #[serde(rename = "thumbnailPreviewSrc")]
     pub thumbnail: Option<String>,
+    pub effects: Vec<ShopEffectImg>,
+}
+
+/// An item returned by `GET /users/@me/collectibles-purchases`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OwnedCollectible {
+    pub sku_id: Id,
+    pub name: String,
+    pub summary: String,
+    /// 0 avatar decoration, 1 profile effect, 2 nameplate, 3 profile frame, 1000 bundle.
+    #[serde(rename = "type")]
+    pub kind: u32,
+    pub items: Vec<ShopItem>,
+    pub purchased_at: Option<String>,
+    pub expires_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -323,12 +348,29 @@ impl ShopProduct {
     }
 
     pub fn nitro_price(&self) -> Option<&Money> {
-        self.price("4")
+        self.price("4").filter(|m| !m.currency.eq_ignore_ascii_case("discord_orb"))
+    }
+
+    /// Orb price when the item can be bought with Discord Orbs.
+    pub fn orb_price(&self) -> Option<&Money> {
+        self.prices
+            .values()
+            .flat_map(|sp| sp.country_prices.prices.iter())
+            .find(|m| m.currency.eq_ignore_ascii_case("discord_orb") && m.amount > 0)
+            .or_else(|| self.variants.iter().find_map(|v| v.orb_price()))
+    }
+
+    /// Collect all SKU IDs owned inside this product (its own SKU or bundled items).
+    pub fn sku_matches(&self, owned: &std::collections::HashSet<Id>) -> bool {
+        owned.contains(&self.sku_id) || (!self.items.is_empty() && self.items.iter().all(|i| owned.contains(&i.sku_id)))
     }
 
     /// Picture to show on the card: decoration, nameplate or effect art.
     pub fn preview(&self) -> Option<(u8, String)> {
-        self.items.iter().find_map(|i| i.preview().map(|u| (i.kind, u)))
+        self.items
+            .iter()
+            .find_map(|i| i.preview().map(|u| (i.kind, u)))
+            .or_else(|| self.variants.iter().find_map(|v| v.preview()))
     }
 }
 
@@ -336,7 +378,7 @@ impl ShopItem {
     pub fn preview(&self) -> Option<String> {
         match self.kind {
             0 => self.asset.as_ref().map(|a| format!("{CDN}/avatar-decoration-presets/{a}.png?size=160&passthrough=false")),
-            1 => self.thumbnail.clone(),
+            1 => self.thumbnail.clone().or_else(|| self.effects.first().map(|e| e.src.clone())),
             2 => self.asset.as_ref().map(|a| {
                 let a = if a.ends_with('/') { a.clone() } else { format!("{a}/") };
                 format!("{CDN}/assets/collectibles/{a}static.png")
@@ -400,5 +442,26 @@ mod tests {
         assert!(q.enrolled() && !q.completed());
         assert!((q.progress() - 0.5).abs() < 1e-6);
         assert!(!q.mobile_only());
+    }
+
+    #[test]
+    fn orb_price_and_owned_collectibles_parse() {
+        let p: ShopProduct = serde_json::from_value(serde_json::json!({
+            "sku_id": "555",
+            "name": "Orb Aura",
+            "type": 0,
+            "items": [{ "type": 0, "sku_id": "555", "asset": "a_orb" }],
+            "prices": {
+                "5": { "country_prices": { "country_code": "US", "prices": [{ "amount": 1500, "currency": "discord_orb", "exponent": 0 }] } }
+            }
+        }))
+        .unwrap();
+        let orb = p.orb_price().unwrap();
+        assert_eq!(orb.amount, 1500);
+        assert_eq!(orb.display(), "1500 Orbs");
+        let mut owned = std::collections::HashSet::new();
+        assert!(!p.sku_matches(&owned));
+        owned.insert(Id(555));
+        assert!(p.sku_matches(&owned));
     }
 }
